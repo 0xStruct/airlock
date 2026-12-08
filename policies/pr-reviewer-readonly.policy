@@ -1,0 +1,12 @@
+# Airlock Starter Policy: pr-reviewer-readonly
+# Read-only code/PR review profile; zero filesystem writes or shell execution.
+
+permit(id = "allow-workspace-read", actions = [FsRead], resources = [FilePath])
+  when { resource.prefix("/workspace") };
+
+permit(id = "allow-mcp-read", actions = [McpCall], resources = [McpTool]);
+
+forbid(id = "forbid-all-writes-and-shell", actions = [FsWrite, ShellExec], resources = [FilePath, Command]);
+
+forbid(id = "forbid-secret-net", actions = [NetRequest, McpCall], resources = [Host, McpTool])
+  when { session.conf >= Secret };

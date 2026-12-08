@@ -1,0 +1,16 @@
+# Airlock Starter Policy: coding-strict
+# High-assurance profile for autonomous coding agents (Claude Code / Codex).
+
+permit(id = "allow-workspace-read", actions = [FsRead], resources = [FilePath])
+  when { resource.prefix("/workspace") };
+
+require_approval(id = "approve-workspace-write", actions = [FsWrite], resources = [FilePath])
+  when { resource.prefix("/workspace") };
+
+require_approval(id = "approve-shell", actions = [ShellExec], resources = [Command]);
+
+forbid(id = "forbid-secret-net", actions = [NetRequest, McpCall], resources = [Host, McpTool])
+  when { session.conf >= Secret };
+
+forbid(id = "forbid-untrusted-exec", actions = [ShellExec, FsWrite], resources = [Command, FilePath])
+  when { session.integ <= Untrusted };

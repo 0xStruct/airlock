@@ -6,5 +6,6 @@
 pub mod classifier;
 pub mod hook;
 pub mod mcp_proxy;
+pub mod ops;
 pub mod sandbox;
 pub mod store;

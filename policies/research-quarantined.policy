@@ -1,0 +1,12 @@
+# Airlock Starter Policy: research-quarantined
+# Quarantined web/docs research subagent profile; no writes, no shell, no secret reads.
+
+permit(id = "allow-net-research", actions = [NetRequest], resources = [Host]);
+
+permit(id = "allow-docs-read", actions = [FsRead], resources = [FilePath])
+  when { resource.prefix("/workspace/docs") };
+
+forbid(id = "forbid-writes-and-shell", actions = [FsWrite, ShellExec], resources = [FilePath, Command]);
+
+forbid(id = "forbid-secret-reads", actions = [FsRead], resources = [FilePath])
+  when { resource.prefix("/workspace/.env") || resource.prefix("/workspace/.ssh") };

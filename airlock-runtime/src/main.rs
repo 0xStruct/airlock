@@ -11,6 +11,7 @@ use airlock_core::lattice::{Conf, Integ, SecurityLabel};
 use airlock_core::types::ApprovalScope;
 use airlock_runtime::hook::{HookHarness, HookPhase, handle_hook_json};
 use airlock_runtime::mcp_proxy::run_stdio_proxy;
+use airlock_runtime::ops::{PolicyProfile, init_workspace, replay_audit_log};
 use airlock_runtime::sandbox::run_sandboxed_command;
 use airlock_runtime::store::{SessionStore, all_default_caps, load_policies_from_path};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -73,6 +74,27 @@ enum AuditCommand {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ProfileArg {
+    CodingStrict,
+    CodingBalanced,
+    PrReviewerReadonly,
+    ResearchQuarantined,
+}
+
+#[derive(Subcommand)]
+enum TraceCommand {
+    /// Re-evaluate a recorded audit.jsonl session against an updated policy
+    Replay {
+        #[arg(long)]
+        audit: PathBuf,
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long, default_value = ".")]
+        workspace: String,
+    },
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Run a transparent stdio MCP proxy enforcing Airlock policies and IFC taint tracking
@@ -124,6 +146,18 @@ enum Commands {
     Audit {
         #[command(subcommand)]
         sub: AuditCommand,
+    },
+    /// Initialize airlock.policy and Claude/Codex hook config from a starter profile
+    Init {
+        #[arg(long, value_enum, default_value_t = ProfileArg::CodingStrict)]
+        profile: ProfileArg,
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+    },
+    /// Inspect and replay recorded audit.jsonl traces
+    Trace {
+        #[command(subcommand)]
+        sub: TraceCommand,
     },
 }
 
@@ -247,6 +281,35 @@ fn main() {
                     print_audit_outcome(&out)
                 })
             }),
+        },
+        Commands::Init { profile, out } => {
+            let p = match profile {
+                ProfileArg::CodingStrict => PolicyProfile::CodingStrict,
+                ProfileArg::CodingBalanced => PolicyProfile::CodingBalanced,
+                ProfileArg::PrReviewerReadonly => PolicyProfile::PrReviewerReadonly,
+                ProfileArg::ResearchQuarantined => PolicyProfile::ResearchQuarantined,
+            };
+            init_workspace(p, &out).map(|()| {
+                println!(
+                    "Initialized Airlock profile '{}' in {}",
+                    p.name(),
+                    out.display()
+                );
+            })
+        }
+        Commands::Trace { sub } => match sub {
+            TraceCommand::Replay {
+                audit,
+                policy,
+                workspace,
+            } => load_policies_from_path(&policy)
+                .and_then(|pols| replay_audit_log(&audit, &pols, &workspace))
+                .and_then(|summary| {
+                    let s = serde_json::to_string_pretty(&summary)
+                        .map_err(|e| format!("JSON encode error: {e}"))?;
+                    println!("{s}");
+                    Ok(())
+                }),
         },
     };
 

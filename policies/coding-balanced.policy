@@ -1,0 +1,15 @@
+# Airlock Starter Policy: coding-balanced
+# Allows normal local workspace edits and clean network fetches; blocks tainted exfiltration.
+
+permit(id = "allow-workspace-rw", actions = [FsRead, FsWrite], resources = [FilePath])
+  when { resource.prefix("/workspace") };
+
+permit(id = "allow-shell-clean", actions = [ShellExec], resources = [Command]);
+
+permit(id = "allow-net-clean", actions = [NetRequest, McpCall], resources = [Host, McpTool]);
+
+forbid(id = "forbid-secret-exfil", actions = [NetRequest, McpCall], resources = [Host, McpTool])
+  when { session.conf >= Secret };
+
+forbid(id = "forbid-untrusted-shell", actions = [ShellExec], resources = [Command])
+  when { session.integ <= Untrusted };
