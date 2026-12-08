@@ -19,6 +19,7 @@ partial def runLoop (stdin : IO.FS.Stream) : IO UInt32 := do
     match processLine trimmed with
     | .ok out =>
         IO.println out
+        (← IO.getStdout).flush
         runLoop stdin
     | .error err =>
         IO.eprintln s!"airlock-oracle error: {err}"

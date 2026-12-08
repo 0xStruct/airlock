@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 airlock-core = { path = "../airlock-core" }
+proptest = "1.9"
+serde_json = "1.0"
 
 [lints]
 workspace = true
