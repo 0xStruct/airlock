@@ -9,6 +9,7 @@ import Airlock.Thm.Delegation
 import Airlock.Thm.Monotonicity
 import Airlock.Thm.Determinism
 import Airlock.Json
+import Airlock.Tests
 
 /-!
 # Airlock Formal Specification (`airlock-spec`)

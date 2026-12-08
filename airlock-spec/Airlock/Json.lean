@@ -338,4 +338,44 @@ instance : FromJson OracleTraceRequest where
     let steps ← j.getObjValAs? (List TraceStep) "steps"
     pure { state, policies, steps }
 
+instance : FromJson SubagentRequest where
+  fromJson? j := do
+    let id ← j.getObjValAs? String "id"
+    let maxDepth ← j.getObjValAs? Nat "max_depth"
+    let requestedCaps ← j.getObjValAs? (List ActionKind) "requested_caps"
+    pure { id, maxDepth, requestedCaps }
+
+structure OracleSpawnRequest where
+  state : SessionState
+  req : SubagentRequest
+  deriving Repr
+
+instance : FromJson OracleSpawnRequest where
+  fromJson? j := do
+    let state ← j.getObjValAs? SessionState "state"
+    let req ← j.getObjValAs? SubagentRequest "req"
+    pure { state, req }
+
+structure OracleSpawnResponse where
+  decision : Decision
+  child : Option SessionState
+  deriving Repr
+
+instance : ToJson OracleSpawnResponse where
+  toJson r := Json.mkObj
+    [ ("decision", toJson r.decision)
+    , ("child", match r.child with | none => Json.null | some c => toJson c)
+    ]
+
+structure OracleValidateResponse where
+  valid : Bool
+  errorCount : Nat
+  deriving Repr
+
+instance : ToJson OracleValidateResponse where
+  toJson r := Json.mkObj
+    [ ("valid", toJson r.valid)
+    , ("error_count", toJson r.errorCount)
+    ]
+
 end Airlock
