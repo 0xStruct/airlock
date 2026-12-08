@@ -1,0 +1,176 @@
+use airlock_core::canon::{
+    canonicalize_host, canonicalize_path, compute_action_hash, detect_secrets,
+};
+use airlock_core::lattice::{Conf, Integ, SecurityLabel};
+use airlock_core::types::{Action, ActionKind, Resource, ResourceKind, ResultMeta, ToolCall};
+use serde_json::Value;
+
+/// Classifies an incoming tool call (from MCP `tools/call` or a harness hook)
+/// into a canonical `ToolCall` for `airlock-core`.
+pub fn classify_tool_call(tool_name: &str, args: &Value, workspace: &str) -> ToolCall {
+    let lower = tool_name.to_ascii_lowercase();
+    let approval_nonce = args
+        .get("_airlock_nonce")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+
+    let (action_kind, res_kind, raw_res, is_source, is_sink) =
+        if lower.contains("read") || lower == "cat" || lower == "view_file" || lower == "grep" {
+            let p = extract_str(args, &["path", "file_path", "file", "target"])
+                .unwrap_or_else(|| workspace.to_owned());
+            (
+                ActionKind::FsRead,
+                ResourceKind::FilePath,
+                canonicalize_path(&p),
+                true,
+                false,
+            )
+        } else if lower.contains("write") || lower.contains("edit") || lower.contains("delete") {
+            let p = extract_str(args, &["path", "file_path", "file", "target"])
+                .unwrap_or_else(|| workspace.to_owned());
+            (
+                ActionKind::FsWrite,
+                ResourceKind::FilePath,
+                canonicalize_path(&p),
+                false,
+                true,
+            )
+        } else if lower.contains("fetch")
+            || lower.contains("http")
+            || lower.contains("curl")
+            || lower.contains("web")
+        {
+            let u = extract_str(args, &["url", "uri", "host", "endpoint"])
+                .unwrap_or_else(|| "unknown.invalid".to_owned());
+            (
+                ActionKind::NetRequest,
+                ResourceKind::Host,
+                canonicalize_host(&u),
+                true,
+                true,
+            )
+        } else if lower.contains("bash")
+            || lower.contains("shell")
+            || lower.contains("exec")
+            || lower.contains("command")
+        {
+            let cmd = extract_str(args, &["command", "cmd", "script"])
+                .unwrap_or_else(|| tool_name.to_owned());
+            (
+                ActionKind::ShellExec,
+                ResourceKind::Command,
+                cmd,
+                true,
+                true,
+            )
+        } else {
+            (
+                ActionKind::McpCall,
+                ResourceKind::McpTool,
+                tool_name.to_owned(),
+                true,
+                true,
+            )
+        };
+
+    let res_label = classify_resource_label(res_kind, &raw_res, workspace);
+    let action_hash = compute_action_hash(action_kind, tool_name, res_kind, &raw_res);
+
+    ToolCall {
+        action: Action {
+            kind: action_kind,
+            name: tool_name.to_owned(),
+        },
+        resource: Resource {
+            kind: res_kind,
+            id: raw_res,
+            label: res_label,
+        },
+        action_hash,
+        is_sink,
+        is_source,
+        approval_nonce,
+    }
+}
+
+pub fn classify_resource_label(
+    kind: ResourceKind,
+    canonical_id: &str,
+    workspace: &str,
+) -> SecurityLabel {
+    match kind {
+        ResourceKind::FilePath => {
+            let lower = canonical_id.to_ascii_lowercase();
+            if lower.contains(".env")
+                || lower.contains(".ssh")
+                || lower.contains("id_rsa")
+                || lower.contains("secret")
+                || lower.contains("credentials")
+                || lower.contains(".aws/")
+            {
+                SecurityLabel {
+                    conf: Conf::Secret,
+                    integ: Integ::Trusted,
+                }
+            } else if canonical_id.starts_with(workspace) {
+                SecurityLabel {
+                    conf: Conf::Internal,
+                    integ: Integ::Trusted,
+                }
+            } else {
+                SecurityLabel {
+                    conf: Conf::Internal,
+                    integ: Integ::Untrusted,
+                }
+            }
+        }
+        ResourceKind::Host => {
+            let lower = canonical_id.to_ascii_lowercase();
+            if lower == "localhost" || lower == "127.0.0.1" {
+                SecurityLabel {
+                    conf: Conf::Internal,
+                    integ: Integ::Verified,
+                }
+            } else {
+                SecurityLabel {
+                    conf: Conf::Public,
+                    integ: Integ::Untrusted,
+                }
+            }
+        }
+        ResourceKind::Command => SecurityLabel {
+            conf: Conf::Internal,
+            integ: Integ::Trusted,
+        },
+        ResourceKind::McpTool | ResourceKind::Repo => SecurityLabel {
+            conf: Conf::Public,
+            integ: Integ::Verified,
+        },
+    }
+}
+
+/// Builds `ResultMeta` from raw tool output text, elevating confidentiality if secrets are found.
+pub fn classify_result_meta(call: &ToolCall, output_text: &str) -> ResultMeta {
+    let has_secret = detect_secrets(output_text);
+    let label = if has_secret {
+        SecurityLabel {
+            conf: Conf::Secret,
+            integ: call.resource.label.integ,
+        }
+    } else {
+        call.resource.label
+    };
+    ResultMeta {
+        label,
+        contains_secret: has_secret,
+    }
+}
+
+fn extract_str(args: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = args.get(*k).and_then(|v| v.as_str()) {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
