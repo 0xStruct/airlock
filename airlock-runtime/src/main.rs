@@ -6,6 +6,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 
+use airlock_core::audit::{AuditOutcome, audit_disjoint, audit_exfil, audit_implies};
 use airlock_core::lattice::{Conf, Integ, SecurityLabel};
 use airlock_core::types::ApprovalScope;
 use airlock_runtime::hook::{HookHarness, HookPhase, handle_hook_json};
@@ -47,6 +48,29 @@ enum ScopeArg {
     Declassify,
     Endorse,
     Both,
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// Prove no Secret session without declassification can write to a Public sink
+    Exfil {
+        #[arg(long)]
+        policy: PathBuf,
+    },
+    /// Prove `new` policy is strictly narrower than or equal to `old` policy
+    Implies {
+        #[arg(long)]
+        old: PathBuf,
+        #[arg(long)]
+        new: PathBuf,
+    },
+    /// Prove two policy sets are mutually exclusive
+    Disjoint {
+        #[arg(long)]
+        p1: PathBuf,
+        #[arg(long)]
+        p2: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -95,6 +119,11 @@ enum Commands {
     Status {
         #[arg(long, default_value = "default-session")]
         session: String,
+    },
+    /// Statically audit policies for exfiltration freedom, refinement, or disjointness
+    Audit {
+        #[command(subcommand)]
+        sub: AuditCommand,
     },
 }
 
@@ -199,10 +228,45 @@ fn main() {
                 println!("{s}");
                 Ok(())
             }),
+        Commands::Audit { sub } => match sub {
+            AuditCommand::Exfil { policy } => load_policies_from_path(&policy).and_then(|pols| {
+                let out = audit_exfil(&pols);
+                print_audit_outcome(&out)
+            }),
+            AuditCommand::Implies { old, new } => {
+                load_policies_from_path(&old).and_then(|old_pol| {
+                    load_policies_from_path(&new).and_then(|new_pol| {
+                        let out = audit_implies(&old_pol, &new_pol);
+                        print_audit_outcome(&out)
+                    })
+                })
+            }
+            AuditCommand::Disjoint { p1, p2 } => load_policies_from_path(&p1).and_then(|pol1| {
+                load_policies_from_path(&p2).and_then(|pol2| {
+                    let out = audit_disjoint(&pol1, &pol2);
+                    print_audit_outcome(&out)
+                })
+            }),
+        },
     };
 
     if let Err(e) = res {
         eprintln!("airlock error: {e}");
         std::process::exit(1);
+    }
+}
+
+fn print_audit_outcome(out: &AuditOutcome) -> Result<(), String> {
+    match out {
+        AuditOutcome::Unsat => {
+            println!("UNSAT (verified: property holds for all reachable states)");
+            Ok(())
+        }
+        AuditOutcome::Sat(cx) => {
+            let s =
+                serde_json::to_string_pretty(cx).map_err(|e| format!("JSON encode error: {e}"))?;
+            println!("SAT (counterexample found):\n{s}");
+            Err("audit property violated".to_owned())
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! against `airlock-core` (Rust).
 
 #![forbid(unsafe_code)]
-#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -143,6 +143,34 @@ impl OracleProcess {
             .as_u64()
             .ok_or_else(|| "missing error_count".to_owned())? as usize;
         Ok((valid, error_count))
+    }
+
+    pub fn emit_symcc_exfil(&mut self, policies: &[Policy]) -> Result<String, String> {
+        let mut line = serde_json::to_string(&json!({
+            "op": "symcc-exfil",
+            "policies": policies,
+        }))
+        .map_err(|e| format!("serialize error: {e}"))?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("oracle write error: {e}"))?;
+        let mut resp_line = String::new();
+        if self
+            .stdout
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("oracle read error: {e}"))?
+            == 0
+        {
+            return Err("airlock-oracle closed stdout unexpectedly".to_owned());
+        }
+        let val: serde_json::Value = serde_json::from_str(resp_line.trim())
+            .map_err(|e| format!("oracle symcc decode error: {e}"))?;
+        val["smt2"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "missing smt2 field".to_owned())
     }
 }
 
@@ -511,5 +539,66 @@ mod tests {
     #[test]
     fn differential_validate_policy_set_matches_lean_oracle() {
         run_validate_differential_campaign(500).expect("validate differential campaign must pass");
+    }
+
+    #[test]
+    fn symcc_emits_smt2_and_counterexamples_replay_identically() {
+        use airlock_core::audit::{AuditOutcome, audit_exfil, audit_implies};
+        use airlock_core::eval::pre_eval;
+        use airlock_core::policy_dsl::parse_policy_dsl;
+        use airlock_core::types::{DecisionKind, OracleTraceRequest, ResultMeta, TraceStep};
+
+        let p_broad = parse_policy_dsl(
+            r#"
+            permit(id = "fs", actions = [FsRead], resources = [FilePath]);
+            permit(id = "net", actions = [NetRequest], resources = [Host]);
+            "#,
+        )
+        .unwrap();
+        let p_narrow = parse_policy_dsl(
+            r#"
+            permit(id = "fs-ws", actions = [FsRead], resources = [FilePath])
+              when { resource.prefix("/workspace") };
+            "#,
+        )
+        .unwrap();
+
+        // Exfil check must be UNSAT
+        assert_eq!(audit_exfil(&p_broad), AuditOutcome::Unsat);
+        // p_narrow => p_broad must be UNSAT
+        assert_eq!(audit_implies(&p_broad, &p_narrow), AuditOutcome::Unsat);
+        // p_broad => p_narrow must be SAT with a concrete counterexample replayed on Lean oracle
+        let cx = match audit_implies(&p_narrow, &p_broad) {
+            AuditOutcome::Sat(cx) => cx,
+            AuditOutcome::Unsat => panic!("expected counterexample"),
+        };
+
+        assert_eq!(
+            pre_eval(&cx.state, &p_broad, &cx.call).0.kind,
+            DecisionKind::Allow
+        );
+        assert_ne!(
+            pre_eval(&cx.state, &p_narrow, &cx.call).0.kind,
+            DecisionKind::Allow
+        );
+
+        let mut oracle = super::OracleProcess::spawn().expect("oracle");
+        let smt2 = oracle.emit_symcc_exfil(&p_broad).expect("smt2");
+        assert!(smt2.contains("(set-logic QF_LIA)"));
+        assert!(smt2.contains("(check-sat)"));
+
+        let req_broad = OracleTraceRequest {
+            state: cx.state.clone(),
+            policies: p_broad,
+            steps: vec![TraceStep {
+                call: cx.call.clone(),
+                result: ResultMeta {
+                    label: cx.call.resource.label,
+                    contains_secret: false,
+                },
+            }],
+        };
+        let lean_broad = oracle.eval_trace(&req_broad).expect("lean broad");
+        assert_eq!(lean_broad.results[0].decision.kind, DecisionKind::Allow);
     }
 }

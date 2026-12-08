@@ -9,6 +9,8 @@ import Airlock.Thm.Delegation
 import Airlock.Thm.Monotonicity
 import Airlock.Thm.Determinism
 import Airlock.Json
+import Airlock.SymCC.Encoder
+import Airlock.Thm.SymCC
 import Airlock.Tests
 
 /-!
