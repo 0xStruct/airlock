@@ -1,5 +1,7 @@
 import Airlock.Spec.Eval
 import Airlock.Validation.Validator
+import Airlock.SymCC.Encoder
+import Airlock.Thm.SymCC
 
 /-!
 # Compile-Time Spec & Validator Tests (`#guard`)
@@ -79,5 +81,11 @@ private def stepExfil : TraceStep :=
 #guard isValidPolicySet basePolicies == true
 #guard isValidPolicySet [{ id := "", effect := .Permit, actionKinds := [], resourceKinds := [], cond := .ResourcePrefix "" }] == false
 #guard isValidPolicySet (basePolicies ++ basePolicies) == false
+
+#guard SymCC.evalSymAllows (SymCC.mkSymEnv { cleanState with label := { conf := .Secret, integ := .Trusted } } stepExfil.call) basePolicies == false
+#guard (SymCC.collectPrefixes basePolicies == ["/workspace"])
+#guard !(SymCC.encodeExfilCheck basePolicies).isEmpty
+#guard !(SymCC.encodeImpliesCheck basePolicies basePolicies).isEmpty
+#guard !(SymCC.encodeDisjointCheck basePolicies basePolicies).isEmpty
 
 end Airlock.Tests

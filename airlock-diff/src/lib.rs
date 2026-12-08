@@ -172,6 +172,68 @@ impl OracleProcess {
             .map(str::to_owned)
             .ok_or_else(|| "missing smt2 field".to_owned())
     }
+
+    pub fn emit_symcc_implies(
+        &mut self,
+        old_policies: &[Policy],
+        new_policies: &[Policy],
+    ) -> Result<String, String> {
+        let mut line = serde_json::to_string(&json!({
+            "op": "symcc-implies",
+            "old_policies": old_policies,
+            "new_policies": new_policies,
+        }))
+        .map_err(|e| format!("serialize error: {e}"))?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("oracle write error: {e}"))?;
+        let mut resp_line = String::new();
+        if self
+            .stdout
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("oracle read error: {e}"))?
+            == 0
+        {
+            return Err("airlock-oracle closed stdout unexpectedly".to_owned());
+        }
+        let val: serde_json::Value = serde_json::from_str(resp_line.trim())
+            .map_err(|e| format!("oracle symcc-implies decode error: {e}"))?;
+        val["smt2"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "missing smt2 field".to_owned())
+    }
+
+    pub fn emit_symcc_disjoint(&mut self, p1: &[Policy], p2: &[Policy]) -> Result<String, String> {
+        let mut line = serde_json::to_string(&json!({
+            "op": "symcc-disjoint",
+            "p1": p1,
+            "p2": p2,
+        }))
+        .map_err(|e| format!("serialize error: {e}"))?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("oracle write error: {e}"))?;
+        let mut resp_line = String::new();
+        if self
+            .stdout
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("oracle read error: {e}"))?
+            == 0
+        {
+            return Err("airlock-oracle closed stdout unexpectedly".to_owned());
+        }
+        let val: serde_json::Value = serde_json::from_str(resp_line.trim())
+            .map_err(|e| format!("oracle symcc-disjoint decode error: {e}"))?;
+        val["smt2"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "missing smt2 field".to_owned())
+    }
 }
 
 impl Drop for OracleProcess {
@@ -600,5 +662,67 @@ mod tests {
         };
         let lean_broad = oracle.eval_trace(&req_broad).expect("lean broad");
         assert_eq!(lean_broad.results[0].decision.kind, DecisionKind::Allow);
+    }
+
+    #[test]
+    fn symcc_disjoint_and_implies_oracle_ops_match_audit() {
+        use airlock_core::audit::{AuditOutcome, audit_disjoint};
+        use airlock_core::policy_dsl::parse_policy_dsl;
+        use airlock_core::types::{DecisionKind, OracleTraceRequest, ResultMeta, TraceStep};
+
+        let p_fs =
+            parse_policy_dsl(r#"permit(id = "fs", actions = [FsRead], resources = [FilePath]);"#)
+                .unwrap();
+        let p_net =
+            parse_policy_dsl(r#"permit(id = "net", actions = [NetRequest], resources = [Host]);"#)
+                .unwrap();
+        let p_fs_ws = parse_policy_dsl(
+            r#"permit(id = "fs-ws", actions = [FsRead], resources = [FilePath]) when { resource.prefix("/workspace") };"#,
+        )
+        .unwrap();
+
+        assert_eq!(audit_disjoint(&p_fs, &p_net), AuditOutcome::Unsat);
+        let cx = match audit_disjoint(&p_fs, &p_fs_ws) {
+            AuditOutcome::Sat(cx) => cx,
+            AuditOutcome::Unsat => panic!("expected overlap counterexample"),
+        };
+
+        let mut oracle = super::OracleProcess::spawn().expect("oracle");
+        assert!(
+            oracle
+                .emit_symcc_implies(&p_fs, &p_fs_ws)
+                .unwrap()
+                .contains("(check-sat)")
+        );
+        assert!(
+            oracle
+                .emit_symcc_disjoint(&p_fs, &p_net)
+                .unwrap()
+                .contains("(check-sat)")
+        );
+
+        let step = TraceStep {
+            call: cx.call,
+            result: ResultMeta {
+                label: airlock_core::lattice::SecurityLabel::CLEAN,
+                contains_secret: false,
+            },
+        };
+        let r1 = oracle
+            .eval_trace(&OracleTraceRequest {
+                state: cx.state.clone(),
+                policies: p_fs,
+                steps: vec![step.clone()],
+            })
+            .unwrap();
+        let r2 = oracle
+            .eval_trace(&OracleTraceRequest {
+                state: cx.state,
+                policies: p_fs_ws,
+                steps: vec![step],
+            })
+            .unwrap();
+        assert_eq!(r1.results[0].decision.kind, DecisionKind::Allow);
+        assert_eq!(r2.results[0].decision.kind, DecisionKind::Allow);
     }
 }

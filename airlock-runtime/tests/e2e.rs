@@ -465,3 +465,77 @@ fn cli_status_hook_and_approve_binaries_work_end_to_end() {
     let app_json: Value = serde_json::from_slice(&app_out.stdout).unwrap();
     assert_eq!(app_json["action_hash"], json!(action_hash));
 }
+
+#[test]
+fn cli_audit_exfil_implies_and_disjoint_work() {
+    let dir = TempDir::new().expect("tempdir");
+    let p_broad = dir.path().join("broad.policy");
+    let p_narrow = dir.path().join("narrow.policy");
+    let p_net = dir.path().join("net.policy");
+
+    std::fs::write(
+        &p_broad,
+        r#"permit(id = "fs", actions = [FsRead], resources = [FilePath]);"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &p_narrow,
+        r#"permit(id = "fs-ws", actions = [FsRead], resources = [FilePath]) when { resource.prefix("/workspace") };"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &p_net,
+        r#"permit(id = "net", actions = [NetRequest], resources = [Host]);"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_airlock-runtime");
+
+    // exfil -> UNSAT (exit 0)
+    let exfil = Command::new(bin)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .args(["audit", "exfil", "--policy"])
+        .arg(&p_broad)
+        .output()
+        .unwrap();
+    assert!(exfil.status.success());
+    assert!(String::from_utf8_lossy(&exfil.stdout).contains("UNSAT"));
+
+    // implies: narrow => broad -> UNSAT (exit 0)
+    let imp_ok = Command::new(bin)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .args(["audit", "implies", "--old"])
+        .arg(&p_broad)
+        .arg("--new")
+        .arg(&p_narrow)
+        .output()
+        .unwrap();
+    assert!(imp_ok.status.success());
+
+    // implies: broad => narrow -> SAT (non-zero exit with counterexample)
+    let imp_fail = Command::new(bin)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .args(["audit", "implies", "--old"])
+        .arg(&p_narrow)
+        .arg("--new")
+        .arg(&p_broad)
+        .output()
+        .unwrap();
+    assert!(!imp_fail.status.success());
+    assert!(String::from_utf8_lossy(&imp_fail.stdout).contains("SAT"));
+
+    // disjoint: fs vs net -> UNSAT (exit 0)
+    let disj = Command::new(bin)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .args(["audit", "disjoint", "--p1"])
+        .arg(&p_broad)
+        .arg("--p2")
+        .arg(&p_net)
+        .output()
+        .unwrap();
+    assert!(disj.status.success());
+}
