@@ -73,6 +73,11 @@ pub fn compute_action_hash(
     hex::encode(hasher.finalize())
 }
 
+/// Hashes a normalized operation envelope without depending on delimiter escaping.
+pub fn hash_operation(operation: &[u8]) -> String {
+    hex::encode(Sha256::digest(operation))
+}
+
 /// Detects common high-entropy / credential patterns in tool outputs for `ResultMeta.contains_secret`.
 pub fn detect_secrets(text: &str) -> bool {
     const PREFIXES: &[&str] = &[

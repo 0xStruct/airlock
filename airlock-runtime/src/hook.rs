@@ -1,10 +1,16 @@
+use std::path::Path;
+
 use airlock_core::canon::redact_secrets;
-use airlock_core::eval::{post_eval, pre_eval};
-use airlock_core::types::{Decision, DecisionKind, OutputAction, PendingOp, PolicySet};
+use airlock_core::eval::post_eval;
+use airlock_core::types::{
+    ActionKind, Decision, DecisionKind, DenyViolation, OutputAction, PendingOp, PolicySet,
+};
 use serde_json::{Value, json};
 
 use crate::classifier::{classify_result_meta, classify_tool_call};
-use crate::store::{AuditEvent, SessionStore, all_default_caps};
+use crate::store::{
+    HookReservation, SessionStore, all_default_caps, approval_hint, evaluate_operation,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookHarness {
@@ -16,9 +22,10 @@ pub enum HookHarness {
 pub enum HookPhase {
     Pre,
     Post,
+    Failed,
 }
 
-/// Evaluates a Claude Code / Codex CLI hook JSON payload and returns the harness response JSON.
+/// Apply decisions and result handling to a correlated harness tool use.
 pub fn handle_hook_json(
     store: &SessionStore,
     policies: &PolicySet,
@@ -27,98 +34,151 @@ pub fn handle_hook_json(
     workspace: &str,
     payload: &Value,
 ) -> Result<Value, String> {
-    let session_id = payload
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("default-session");
-    let tool_name = payload
-        .get("tool_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let tool_input = payload.get("tool_input").cloned().unwrap_or(json!({}));
-
-    let call = classify_tool_call(tool_name, &tool_input, workspace);
-    let mut state = store.load_or_init(session_id, "hook-user", all_default_caps())?;
-
-    match phase {
-        HookPhase::Pre => {
-            let (dec, _pending) = pre_eval(&state, policies, &call);
-            store.append_audit(&AuditEvent {
-                session_id,
-                phase: "hook:pre",
-                tool_name,
-                resource_id: &call.resource.id,
-                action_hash: &call.action_hash,
-                decision: &dec,
-                output_action: OutputAction::PassThrough,
-                label: state.label,
-            })?;
-            Ok(format_hook_response(harness, &dec, &call.action_hash))
+    let session_id = required_str(payload, "session_id")?;
+    let tool_use_id = required_str(payload, "tool_use_id")?;
+    let tool_name = required_str(payload, "tool_name")?;
+    let tool_input = payload
+        .get("tool_input")
+        .filter(|v| v.is_object())
+        .ok_or("missing tool_input")?;
+    let scope = json!([
+        "hook",
+        match harness {
+            HookHarness::Claude => "claude",
+            HookHarness::Codex => "codex",
         }
-        HookPhase::Post => {
-            let tool_response = payload
-                .get("tool_response")
-                .map(|v| match v.as_str() {
-                    Some(s) => s.to_owned(),
-                    None => v.to_string(),
-                })
-                .unwrap_or_default();
+    ]);
+    let cwd = Path::new(payload["cwd"].as_str().unwrap_or(workspace));
+    let mut call = classify_tool_call(tool_name, tool_input, workspace, cwd, &scope);
+    let reservation = HookReservation {
+        tool_use_id: tool_use_id.to_owned(),
+        action_hash: call.action_hash.clone(),
+    };
+    let mut session = store.lock_session(session_id, "hook-user", all_default_caps())?;
 
-            let (dec, pending_opt) = pre_eval(&state, policies, &call);
-            let pending = pending_opt.unwrap_or(PendingOp {
-                call: call.clone(),
-                consumed_nonce: None,
-            });
-            let res_meta = classify_result_meta(&call, &tool_response);
-            let (out_act, next_state) = post_eval(&state, &pending, &res_meta);
-            state = next_state;
-            store.save(session_id, &state)?;
-            store.append_audit(&AuditEvent {
-                session_id,
-                phase: "hook:post",
-                tool_name,
-                resource_id: &call.resource.id,
-                action_hash: &call.action_hash,
-                decision: &dec,
-                output_action: out_act,
-                label: state.label,
-            })?;
+    if phase == HookPhase::Pre {
+        if session.pending_hook().is_some() {
+            return Err(
+                "Airlock is waiting for the previous tool result in this session".to_owned(),
+            );
+        }
+        let (mut decision, mut pending) = evaluate_operation(session.state(), policies, &mut call);
+        let shell_denial =
+            call.action.kind == ActionKind::ShellExec && decision.kind != DecisionKind::Deny;
+        if shell_denial {
+            decision = Decision::deny(
+                DenyViolation::MissingCapability,
+                None,
+                Some("Shell execution requires the isolated Airlock sandbox".to_owned()),
+            );
+            pending = None;
+        }
+        store.append_decision(
+            session_id,
+            "hook:pre",
+            session.state(),
+            &call,
+            &decision,
+            shell_denial,
+        )?;
+        if let Some(pending) = pending {
+            session.reserve(&pending, Some(reservation))?;
+        }
+        return Ok(format_pre_response(
+            harness,
+            session_id,
+            &decision,
+            &call.action_hash,
+        ));
+    }
 
-            if out_act == OutputAction::RedactSecrets {
-                Ok(json!({
-                    "output_action": "RedactSecrets",
-                    "redacted_output": redact_secrets(&tool_response),
-                    "session_label": state.label
-                }))
-            } else {
-                Ok(json!({
-                    "output_action": "PassThrough",
-                    "session_label": state.label
-                }))
+    if session.pending_hook() != Some(&reservation) {
+        return Err("tool result does not match the authorized in-flight operation".to_owned());
+    }
+    let result_field = if phase == HookPhase::Failed {
+        "error"
+    } else {
+        "tool_response"
+    };
+    let result = payload.get(result_field).ok_or("missing tool result")?;
+    let meta = classify_result_meta(&call, &result.to_string());
+    let pending = PendingOp {
+        call,
+        consumed_nonce: None,
+    };
+    let (output, next_state) = post_eval(session.state(), &pending, &meta);
+    session.complete(next_state)?;
+    if output != OutputAction::RedactSecrets {
+        return Ok(json!({}));
+    }
+
+    let mut replacement = result.clone();
+    redact_json(&mut replacement);
+    Ok(match harness {
+        HookHarness::Claude if phase == HookPhase::Failed => json!({
+            "systemMessage": "Airlock detected sensitive data in the tool error. The session is marked Secret."
+        }),
+        HookHarness::Claude => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "updatedToolOutput": replacement
+            }
+        }),
+        HookHarness::Codex => json!({
+            "output_action": "RedactSecrets",
+            "redacted_output": replacement
+        }),
+    })
+}
+
+fn required_str<'a>(payload: &'a Value, field: &str) -> Result<&'a str, String> {
+    payload[field]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("missing hook {field}"))
+}
+
+fn redact_json(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = redact_secrets(text),
+        Value::Array(items) => items.iter_mut().for_each(redact_json),
+        Value::Object(fields) => {
+            for (key, mut child) in std::mem::take(fields) {
+                redact_json(&mut child);
+                fields.insert(redact_secrets(&key), child);
             }
         }
+        _ => {}
     }
 }
 
-fn format_hook_response(harness: HookHarness, dec: &Decision, action_hash: &str) -> Value {
-    let permission = match dec.kind {
-        DecisionKind::Allow => "allow",
-        DecisionKind::Deny => "deny",
-        DecisionKind::RequireApproval => "ask",
+fn format_pre_response(
+    harness: HookHarness,
+    session_id: &str,
+    dec: &Decision,
+    action_hash: &str,
+) -> Value {
+    // Harness permission prompts cannot mint Airlock approvals or reserve this operation.
+    let permission = if dec.kind == DecisionKind::Allow {
+        "allow"
+    } else {
+        "deny"
     };
-    let reason = dec
-        .remediation
-        .clone()
-        .unwrap_or_else(|| format!("Airlock decision: {permission} (action_hash={action_hash})"));
-
+    let mut reason = format!(
+        "Airlock {permission} ({:?}, action_hash={action_hash}). {}",
+        dec.violation,
+        dec.remediation.as_deref().unwrap_or(""),
+    );
+    if let Some(hint) = approval_hint(session_id, action_hash, dec) {
+        reason.push(' ');
+        reason.push_str(&hint);
+    }
     match harness {
         HookHarness::Claude => json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": permission,
-                "permissionDecisionReason": reason,
-                "airlockViolation": dec.violation,
-                "actionHash": action_hash
+                "permissionDecisionReason": reason
             }
         }),
         HookHarness::Codex => json!({

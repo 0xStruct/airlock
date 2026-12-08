@@ -11,7 +11,7 @@ use airlock_core::lattice::{Conf, Integ, SecurityLabel};
 use airlock_core::types::ApprovalScope;
 use airlock_runtime::hook::{HookHarness, HookPhase, handle_hook_json};
 use airlock_runtime::mcp_proxy::run_stdio_proxy;
-use airlock_runtime::ops::{PolicyProfile, init_workspace, replay_audit_log};
+use airlock_runtime::ops::{PolicyProfile, init_workspace_with_state, replay_audit_log};
 use airlock_runtime::sandbox::run_sandboxed_command;
 use airlock_runtime::store::{SessionStore, all_default_caps, load_policies_from_path};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -42,6 +42,7 @@ enum HarnessArg {
 enum PhaseArg {
     Pre,
     Post,
+    Failed,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -53,19 +54,19 @@ enum ScopeArg {
 
 #[derive(Subcommand)]
 enum AuditCommand {
-    /// Prove no Secret session without declassification can write to a Public sink
+    /// Check whether Secret can flow to a Public sink without declassification
     Exfil {
         #[arg(long)]
         policy: PathBuf,
     },
-    /// Prove `new` policy is strictly narrower than or equal to `old` policy
+    /// Check for new direct allows over the modeled pre-evaluation domain
     Implies {
         #[arg(long)]
         old: PathBuf,
         #[arg(long)]
         new: PathBuf,
     },
-    /// Prove two policy sets are mutually exclusive
+    /// Check whether two policy sets can allow the same modeled request
     Disjoint {
         #[arg(long)]
         p1: PathBuf,
@@ -128,7 +129,7 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ScopeArg::Both)]
         scope: ScopeArg,
     },
-    /// Run a shell command under an OS sandbox conditioned on session taint
+    /// Run an offline shell command under the macOS sandbox
     Sandbox {
         #[arg(long, default_value = "default-session")]
         session: String,
@@ -147,7 +148,7 @@ enum Commands {
         #[command(subcommand)]
         sub: AuditCommand,
     },
-    /// Initialize airlock.policy and Claude/Codex hook config from a starter profile
+    /// Initialize airlock.policy and Claude hook config from a starter profile
     Init {
         #[arg(long, value_enum, default_value_t = ProfileArg::CodingStrict)]
         profile: ProfileArg,
@@ -163,12 +164,21 @@ enum Commands {
 
 fn main() {
     let cli = Cli::parse();
+    let blocking_pre_hook = matches!(
+        &cli.command,
+        Commands::Hook {
+            harness: HarnessArg::Claude,
+            phase: PhaseArg::Pre,
+            ..
+        }
+    );
+    let error_status = if blocking_pre_hook { 2 } else { 1 };
     let state_dir = cli.state_dir.unwrap_or_else(SessionStore::default_root);
     let store = match SessionStore::new(state_dir) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("airlock error: {e}");
-            std::process::exit(1);
+            std::process::exit(error_status);
         }
     };
 
@@ -189,13 +199,13 @@ fn main() {
             let mut raw = String::new();
             if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
                 eprintln!("airlock hook read error: {e}");
-                std::process::exit(1);
+                std::process::exit(error_status);
             }
             let payload: Value = match serde_json::from_str(&raw) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("airlock hook invalid JSON: {e}");
-                    std::process::exit(1);
+                    std::process::exit(error_status);
                 }
             };
             let h = match harness {
@@ -205,8 +215,15 @@ fn main() {
             let p = match phase {
                 PhaseArg::Pre => HookPhase::Pre,
                 PhaseArg::Post => HookPhase::Post,
+                PhaseArg::Failed => HookPhase::Failed,
             };
-            load_policies_from_path(&policy)
+            let policies = if p == HookPhase::Pre {
+                load_policies_from_path(&policy)
+            } else {
+                // Results are tied to a stored authorization, even across policy reloads.
+                Ok(Vec::new())
+            };
+            policies
                 .and_then(|pols| handle_hook_json(&store, &pols, h, p, &workspace, &payload))
                 .and_then(|out| {
                     let s = serde_json::to_string(&out)
@@ -248,7 +265,7 @@ fn main() {
             cmd,
         } => store
             .load_or_init(&session, "local-user", all_default_caps())
-            .and_then(|st| run_sandboxed_command(st.label, &workspace, &cmd))
+            .and_then(|st| run_sandboxed_command(st.label, &workspace, store.root(), &cmd))
             .map(|code| {
                 if code != 0 {
                     std::process::exit(code);
@@ -289,7 +306,7 @@ fn main() {
                 ProfileArg::PrReviewerReadonly => PolicyProfile::PrReviewerReadonly,
                 ProfileArg::ResearchQuarantined => PolicyProfile::ResearchQuarantined,
             };
-            init_workspace(p, &out).map(|()| {
+            init_workspace_with_state(p, &out, store.root()).map(|()| {
                 println!(
                     "Initialized Airlock profile '{}' in {}",
                     p.name(),
@@ -315,14 +332,14 @@ fn main() {
 
     if let Err(e) = res {
         eprintln!("airlock error: {e}");
-        std::process::exit(1);
+        std::process::exit(error_status);
     }
 }
 
 fn print_audit_outcome(out: &AuditOutcome) -> Result<(), String> {
     match out {
         AuditOutcome::Unsat => {
-            println!("UNSAT (verified: property holds for all reachable states)");
+            println!("UNSAT (no counterexample in the modeled single-call authorization domain)");
             Ok(())
         }
         AuditOutcome::Sat(cx) => {

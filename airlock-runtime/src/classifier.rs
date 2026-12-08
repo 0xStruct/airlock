@@ -1,80 +1,100 @@
-use airlock_core::canon::{
-    canonicalize_host, canonicalize_path, compute_action_hash, detect_secrets,
-};
+use std::path::Path;
+
+use airlock_core::canon::{canonicalize_host, canonicalize_path, detect_secrets, hash_operation};
 use airlock_core::lattice::{Conf, Integ, SecurityLabel};
 use airlock_core::types::{Action, ActionKind, Resource, ResourceKind, ResultMeta, ToolCall};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Classifies an incoming tool call (from MCP `tools/call` or a harness hook)
 /// into a canonical `ToolCall` for `airlock-core`.
-pub fn classify_tool_call(tool_name: &str, args: &Value, workspace: &str) -> ToolCall {
+pub(crate) fn classify_tool_call(
+    tool_name: &str,
+    args: &Value,
+    workspace: &str,
+    cwd: &Path,
+    scope: &Value,
+) -> ToolCall {
     let lower = tool_name.to_ascii_lowercase();
     let approval_nonce = args
         .get("_airlock_nonce")
         .and_then(|v| v.as_str())
         .map(str::to_owned);
 
-    let (action_kind, res_kind, raw_res, is_source, is_sink) =
-        if lower.contains("read") || lower == "cat" || lower == "view_file" || lower == "grep" {
-            let p = extract_str(args, &["path", "file_path", "file", "target"])
-                .unwrap_or_else(|| workspace.to_owned());
-            (
-                ActionKind::FsRead,
-                ResourceKind::FilePath,
-                canonicalize_path(&p),
-                true,
-                false,
-            )
-        } else if lower.contains("write") || lower.contains("edit") || lower.contains("delete") {
-            let p = extract_str(args, &["path", "file_path", "file", "target"])
-                .unwrap_or_else(|| workspace.to_owned());
-            (
-                ActionKind::FsWrite,
-                ResourceKind::FilePath,
-                canonicalize_path(&p),
-                false,
-                true,
-            )
-        } else if lower.contains("fetch")
-            || lower.contains("http")
-            || lower.contains("curl")
-            || lower.contains("web")
-        {
-            let u = extract_str(args, &["url", "uri", "host", "endpoint"])
-                .unwrap_or_else(|| "unknown.invalid".to_owned());
-            (
-                ActionKind::NetRequest,
-                ResourceKind::Host,
-                canonicalize_host(&u),
-                true,
-                true,
-            )
-        } else if lower.contains("bash")
-            || lower.contains("shell")
-            || lower.contains("exec")
-            || lower.contains("command")
-        {
-            let cmd = extract_str(args, &["command", "cmd", "script"])
-                .unwrap_or_else(|| tool_name.to_owned());
-            (
-                ActionKind::ShellExec,
-                ResourceKind::Command,
-                cmd,
-                true,
-                true,
-            )
-        } else {
-            (
-                ActionKind::McpCall,
-                ResourceKind::McpTool,
-                tool_name.to_owned(),
-                true,
-                true,
-            )
-        };
+    let (action_kind, res_kind, raw_res, is_source, is_sink) = if lower.contains("bash")
+        || lower.contains("shell")
+        || lower.contains("exec")
+        || lower.contains("command")
+    {
+        let cmd = extract_str(args, &["command", "cmd", "script"])
+            .unwrap_or_else(|| tool_name.to_owned());
+        (
+            ActionKind::ShellExec,
+            ResourceKind::Command,
+            cmd,
+            true,
+            true,
+        )
+    } else if lower.contains("read") || lower == "cat" || lower == "view_file" || lower == "grep" {
+        let p = extract_str(args, &["path", "file_path", "file", "target"])
+            .unwrap_or_else(|| workspace.to_owned());
+        (
+            ActionKind::FsRead,
+            ResourceKind::FilePath,
+            canonicalize_path(&cwd.join(p).to_string_lossy()),
+            true,
+            false,
+        )
+    } else if lower.contains("write") || lower.contains("edit") || lower.contains("delete") {
+        let p = extract_str(args, &["path", "file_path", "file", "target"])
+            .unwrap_or_else(|| workspace.to_owned());
+        (
+            ActionKind::FsWrite,
+            ResourceKind::FilePath,
+            canonicalize_path(&cwd.join(p).to_string_lossy()),
+            false,
+            true,
+        )
+    } else if lower.contains("fetch")
+        || lower.contains("http")
+        || lower.contains("curl")
+        || lower.contains("web")
+    {
+        let u = extract_str(args, &["url", "uri", "host", "endpoint"])
+            .unwrap_or_else(|| "unknown.invalid".to_owned());
+        (
+            ActionKind::NetRequest,
+            ResourceKind::Host,
+            canonicalize_host(&u),
+            true,
+            true,
+        )
+    } else {
+        (
+            ActionKind::McpCall,
+            ResourceKind::McpTool,
+            tool_name.to_owned(),
+            true,
+            true,
+        )
+    };
 
     let res_label = classify_resource_label(res_kind, &raw_res, workspace);
-    let action_hash = compute_action_hash(action_kind, tool_name, res_kind, &raw_res);
+    let mut operation_args = args.clone();
+    if let Some(fields) = operation_args.as_object_mut() {
+        fields.remove("_airlock_nonce");
+    }
+    let operation = json!([
+        "airlock-operation-v2",
+        scope,
+        workspace,
+        cwd,
+        action_kind,
+        tool_name,
+        res_kind,
+        raw_res,
+        operation_args
+    ]);
+    let action_hash = hash_operation(operation.to_string().as_bytes());
 
     ToolCall {
         action: Action {
@@ -112,7 +132,7 @@ pub fn classify_resource_label(
                     conf: Conf::Secret,
                     integ: Integ::Trusted,
                 }
-            } else if canonical_id.starts_with(workspace) {
+            } else if Path::new(canonical_id).starts_with(workspace) {
                 SecurityLabel {
                     conf: Conf::Internal,
                     integ: Integ::Trusted,

@@ -266,4 +266,32 @@ mod tests {
             start.elapsed()
         );
     }
+
+    #[test]
+    fn policy_audit_covers_declassification_and_unmatched_prefixes() -> Result<(), &'static str> {
+        use crate::audit::{AuditOutcome, audit_implies};
+
+        let broad =
+            parse_policy_dsl(r#"permit(id = "read", actions = [FsRead], resources = [FilePath]);"#)
+                .unwrap();
+        let narrow = parse_policy_dsl(
+            r#"permit(id = "read", actions = [FsRead], resources = [FilePath])
+                when { resource.prefix("/__unmatched__") };"#,
+        )
+        .unwrap();
+        let AuditOutcome::Sat(example) = audit_implies(&narrow, &broad) else {
+            return Err("expected a modeled request outside the restricted prefix");
+        };
+        assert_eq!(example.call.resource.id, "");
+        assert!(example.state.approvals[0].scope.covers_declassify());
+        assert_eq!(
+            pre_eval(&example.state, &narrow, &example.call).0.kind,
+            DecisionKind::Deny
+        );
+        assert_eq!(
+            pre_eval(&example.state, &broad, &example.call).0.kind,
+            DecisionKind::Allow
+        );
+        Ok(())
+    }
 }

@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  lean-spec:
+  workspace:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,10 +24,6 @@ jobs:
             exit 1
           fi
 
-  rust-workspace:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

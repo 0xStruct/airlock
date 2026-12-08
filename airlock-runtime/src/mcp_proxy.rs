@@ -1,15 +1,21 @@
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
-use airlock_core::canon::redact_secrets;
-use airlock_core::eval::{post_eval, pre_eval};
-use airlock_core::types::{Decision, DecisionKind, OutputAction, PolicySet, ToolCall};
+use airlock_core::canon::detect_secrets;
+use airlock_core::eval::post_eval;
+use airlock_core::types::{
+    ActionKind, Decision, DecisionKind, DenyViolation, OutputAction, PolicySet, ToolCall,
+};
 use serde_json::{Value, json};
 
 use crate::classifier::{classify_result_meta, classify_tool_call};
-use crate::store::{AuditEvent, SessionStore, all_default_caps};
+use crate::store::{SessionStore, all_default_caps, evaluate_operation};
 
-/// Runs a transparent stdio JSON-RPC 2.0 MCP proxy wrapping `upstream_cmd`.
+const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
+const MAX_NOTIFICATION_LINES: usize = 64;
+
+/// Proxies a serial stdio tools session to an operator-trusted MCP server.
 pub fn run_stdio_proxy(
     store: &SessionStore,
     policies: &PolicySet,
@@ -20,191 +26,336 @@ pub fn run_stdio_proxy(
     let (program, args) = upstream_cmd
         .split_first()
         .ok_or_else(|| "missing upstream MCP server command after `--`".to_owned())?;
-
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("failed to determine upstream working directory: {e}"))?;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("failed to spawn upstream MCP server '{program}': {e}"))?;
+        .map_err(|e| format!("failed to spawn upstream MCP server: {e}"))?;
 
-    let child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "missing upstream stdin".to_owned())?;
-    let child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "missing upstream stdout".to_owned())?;
+    let result = (|| {
+        let mut upstream_in = BufWriter::new(child.stdin.take().ok_or("missing upstream stdin")?);
+        let mut upstream_out =
+            BufReader::new(child.stdout.take().ok_or("missing upstream stdout")?);
+        let mut client_in = std::io::stdin().lock();
+        let mut client_out = BufWriter::new(std::io::stdout().lock());
+        let scope = json!(["mcp", upstream_cmd]);
+        let mut list_cursor: Option<Value> = None;
 
-    let mut up_in = BufWriter::new(child_stdin);
-    let mut up_out = BufReader::new(child_stdout);
+        while let Some(line) = read_line(&mut client_in)? {
+            let msg: Value = match serde_json::from_str(&line) {
+                Ok(msg) => msg,
+                Err(_) => {
+                    write_json_line(
+                        &mut client_out,
+                        &rpc_error(&Value::Null, -32700, "Invalid JSON"),
+                    )?;
+                    continue;
+                }
+            };
 
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut client_in = BufReader::new(stdin.lock());
-    let mut client_out = BufWriter::new(stdout.lock());
-
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = client_in
-            .read_line(&mut line)
-            .map_err(|e| format!("client read error: {e}"))?;
-        if n == 0 {
-            break;
+            let response = match (msg["method"].as_str(), msg.get("id")) {
+                (Some("notifications/initialized"), None) if msg["jsonrpc"] == "2.0" => {
+                    write_json_line(
+                        &mut upstream_in,
+                        &json!({
+                            "jsonrpc": "2.0", "method": "notifications/initialized"
+                        }),
+                    )?;
+                    continue;
+                }
+                (_, None) if msg["jsonrpc"] == "2.0" && msg["method"].is_string() => continue,
+                (Some(method), Some(id))
+                    if msg["jsonrpc"] == "2.0" && (id.is_string() || id.is_number()) =>
+                {
+                    let mut upstream = Upstream {
+                        input: &mut upstream_in,
+                        output: &mut upstream_out,
+                    };
+                    match method {
+                        "tools/call" => {
+                            let ctx = ToolContext {
+                                store,
+                                policies,
+                                session_id,
+                                workspace,
+                                cwd: &cwd,
+                                scope: &scope,
+                            };
+                            handle_tool_call(&ctx, &mut upstream, msg.clone(), id)?
+                        }
+                        "tools/list"
+                            if msg["params"].get("cursor").is_some()
+                                && msg["params"].get("cursor") != list_cursor.as_ref() =>
+                        {
+                            rpc_error(id, -32602, "Unknown discovery cursor")
+                        }
+                        "initialize" | "tools/list" | "ping" => {
+                            let request = discovery_request(method, id, &msg["params"]);
+                            let response = upstream.request(&request, id)?;
+                            let response = discovery_response(method, id, response);
+                            if method == "tools/list" {
+                                list_cursor = response["result"].get("nextCursor").cloned();
+                            }
+                            response
+                        }
+                        _ => rpc_error(
+                            id,
+                            -32601,
+                            "Method outside Airlock's tools-only MCP surface",
+                        ),
+                    }
+                }
+                _ => rpc_error(&Value::Null, -32600, "Invalid JSON-RPC request"),
+            };
+            write_json_line(&mut client_out, &response)?;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Invalid JSON: {e}") }
-                });
-                write_json_line(&mut client_out, &err_resp)?;
+        Ok(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+struct Upstream<'a, W, R> {
+    input: &'a mut W,
+    output: &'a mut R,
+}
+
+impl<W: Write, R: BufRead> Upstream<'_, W, R> {
+    fn request(&mut self, msg: &Value, id: &Value) -> Result<Value, String> {
+        write_json_line(self.input, msg)?;
+        for _ in 0..=MAX_NOTIFICATION_LINES {
+            let line = read_line(self.output)?.ok_or("upstream closed before responding")?;
+            let response: Value =
+                serde_json::from_str(&line).map_err(|_| "invalid upstream JSON")?;
+            if response["jsonrpc"] != "2.0" {
+                return Err("invalid upstream JSON-RPC version".to_owned());
+            }
+            if response.get("id").is_none() && response["method"].is_string() {
+                // Notifications are outside the mediated response. Do not expose their contents.
                 continue;
             }
-        };
-
-        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        if method == "tools/call" {
-            let id = msg.get("id").cloned().unwrap_or(Value::Null);
-            let params = msg.get("params").cloned().unwrap_or(Value::Null);
-            let tool_name = params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let tool_args = params.get("arguments").cloned().unwrap_or(json!({}));
-
-            let call = classify_tool_call(tool_name, &tool_args, workspace);
-            let mut state = store.load_or_init(session_id, "mcp-user", all_default_caps())?;
-            let (dec, pending_opt) = pre_eval(&state, policies, &call);
-
-            if let Some(pending) = pending_opt {
-                // Forward allowed call to upstream MCP server
-                up_in
-                    .write_all(trimmed.as_bytes())
-                    .and_then(|()| up_in.write_all(b"\n"))
-                    .and_then(|()| up_in.flush())
-                    .map_err(|e| format!("upstream write error: {e}"))?;
-
-                let mut up_line = String::new();
-                let up_n = up_out
-                    .read_line(&mut up_line)
-                    .map_err(|e| format!("upstream read error: {e}"))?;
-                if up_n == 0 {
-                    return Err("upstream MCP server closed stdout unexpectedly".to_owned());
-                }
-                let mut up_resp: Value = serde_json::from_str(up_line.trim())
-                    .map_err(|e| format!("upstream invalid JSON: {e}"))?;
-
-                let raw_text = extract_mcp_text(&up_resp);
-                let res_meta = classify_result_meta(&call, &raw_text);
-                let (out_act, next_state) = post_eval(&state, &pending, &res_meta);
-                state = next_state;
-                store.save(session_id, &state)?;
-                store.append_audit(&AuditEvent {
-                    session_id,
-                    phase: "mcp:post",
-                    tool_name,
-                    resource_id: &call.resource.id,
-                    action_hash: &call.action_hash,
-                    decision: &dec,
-                    output_action: out_act,
-                    label: state.label,
-                })?;
-
-                if out_act == OutputAction::RedactSecrets {
-                    redact_mcp_response(&mut up_resp);
-                }
-                write_json_line(&mut client_out, &up_resp)?;
-            } else {
-                store.append_audit(&AuditEvent {
-                    session_id,
-                    phase: "mcp:pre",
-                    tool_name,
-                    resource_id: &call.resource.id,
-                    action_hash: &call.action_hash,
-                    decision: &dec,
-                    output_action: OutputAction::PassThrough,
-                    label: state.label,
-                })?;
-                let deny_resp = format_self_healing_mcp_error(id, session_id, &call, &dec);
-                write_json_line(&mut client_out, &deny_resp)?;
+            if response.get("id") != Some(id)
+                || response.get("method").is_some()
+                || (response.get("result").is_some() == response.get("error").is_some())
+            {
+                return Err("unexpected upstream message for pending MCP request".to_owned());
             }
-        } else {
-            // Pass through non-tool-call requests; forward response if `id` is present
-            up_in
-                .write_all(trimmed.as_bytes())
-                .and_then(|()| up_in.write_all(b"\n"))
-                .and_then(|()| up_in.flush())
-                .map_err(|e| format!("upstream write error: {e}"))?;
-
-            if msg.get("id").is_some() {
-                let mut up_line = String::new();
-                let up_n = up_out
-                    .read_line(&mut up_line)
-                    .map_err(|e| format!("upstream read error: {e}"))?;
-                if up_n == 0 {
-                    break;
-                }
-                client_out
-                    .write_all(up_line.as_bytes())
-                    .and_then(|()| client_out.flush())
-                    .map_err(|e| format!("client write error: {e}"))?;
-            }
+            return Ok(response);
         }
+        Err("too many upstream notifications before response".to_owned())
     }
+}
 
-    drop(up_in);
-    let _ = child.wait();
-    Ok(())
+struct ToolContext<'a> {
+    store: &'a SessionStore,
+    policies: &'a PolicySet,
+    session_id: &'a str,
+    workspace: &'a str,
+    cwd: &'a Path,
+    scope: &'a Value,
+}
+
+fn handle_tool_call(
+    ctx: &ToolContext<'_>,
+    upstream: &mut Upstream<'_, impl Write, impl BufRead>,
+    msg: Value,
+    id: &Value,
+) -> Result<Value, String> {
+    let Some(tool_name) = msg["params"]["name"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(rpc_error(id, -32602, "Tool name is required"));
+    };
+    let mut args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
+    if !args.is_object()
+        || args
+            .get("_airlock_nonce")
+            .is_some_and(|nonce| !nonce.is_string())
+    {
+        return Ok(rpc_error(
+            id,
+            -32602,
+            "Invalid tool arguments or approval nonce",
+        ));
+    }
+    let mut call = classify_tool_call(tool_name, &args, ctx.workspace, ctx.cwd, ctx.scope);
+    let mut session = ctx
+        .store
+        .lock_session(ctx.session_id, "mcp-user", all_default_caps())?;
+    let (decision, pending) = if session.pending_hook().is_some() {
+        return Ok(rpc_error(
+            id,
+            -32000,
+            "Airlock session has a pending hook operation",
+        ));
+    } else if call.action.kind == ActionKind::ShellExec {
+        let reason = "Shell execution requires the isolated Airlock sandbox";
+        (
+            Decision::deny(
+                DenyViolation::MissingCapability,
+                None,
+                Some(reason.to_owned()),
+            ),
+            None,
+        )
+    } else {
+        evaluate_operation(session.state(), ctx.policies, &mut call)
+    };
+    ctx.store.append_decision(
+        ctx.session_id,
+        "mcp:pre",
+        session.state(),
+        &call,
+        &decision,
+        call.action.kind == ActionKind::ShellExec,
+    )?;
+    let Some(mut pending) = pending else {
+        return Ok(format_self_healing_mcp_error(
+            id.clone(),
+            ctx.session_id,
+            &call,
+            &decision,
+        ));
+    };
+
+    session.reserve(&pending, None)?;
+    pending.consumed_nonce = None; // Already consumed durably.
+    if let Some(fields) = args.as_object_mut() {
+        fields.remove("_airlock_nonce");
+    }
+    let forwarded = json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": tool_name, "arguments": args }
+    });
+    let response = upstream.request(&forwarded, id)?;
+    let meta = classify_result_meta(&call, &response.to_string());
+    let (output, next_state) = post_eval(session.state(), &pending, &meta);
+    session.complete(next_state)?;
+
+    let result = &response["result"];
+    Ok(if output == OutputAction::RedactSecrets {
+        tool_error(id, "[REDACTED BY AIRLOCK: sensitive tool result]")
+    } else if response.get("error").is_some() {
+        rpc_error(id, -32000, "Upstream tool failed")
+    } else if supported_tool_result(result) {
+        let mut result = result.clone();
+        if let Some(fields) = result.as_object_mut() {
+            fields.remove("_meta");
+        }
+        json!({"jsonrpc": "2.0", "id": id, "result": result})
+    } else {
+        tool_error(id, "Airlock withheld an unsupported tool result")
+    })
+}
+
+fn supported_tool_result(result: &Value) -> bool {
+    result.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "content" | "structuredContent" | "isError" | "_meta"
+            )
+        })
+    }) && result["content"].as_array().is_some_and(|items| {
+        items.iter().all(|item| {
+            item["type"] == "text"
+                && item["text"].is_string()
+                && item.as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "type" | "text"))
+                })
+        })
+    }) && result.get("isError").is_none_or(Value::is_boolean)
+}
+
+fn supported_version(version: &str) -> bool {
+    matches!(
+        version,
+        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+    )
+}
+
+fn discovery_request(method: &str, id: &Value, params: &Value) -> Value {
+    let mut request = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    if method == "initialize" {
+        request["params"] = json!({
+            "protocolVersion": params["protocolVersion"].as_str().filter(|version| supported_version(version)).unwrap_or("2025-11-25"),
+            "clientInfo": {"name": "Airlock", "version": env!("CARGO_PKG_VERSION")},
+            "capabilities": {}
+        });
+    } else if method == "tools/list" && params["cursor"].is_string() {
+        request["params"] = json!({"cursor": params["cursor"]});
+    }
+    request
+}
+
+fn discovery_response(method: &str, id: &Value, response: Value) -> Value {
+    if response.get("error").is_some() || detect_secrets(&response.to_string()) {
+        return rpc_error(
+            id,
+            -32000,
+            "Airlock withheld the upstream discovery response",
+        );
+    }
+    let result = &response["result"];
+    let result = match method {
+        "initialize"
+            if result["protocolVersion"]
+                .as_str()
+                .is_some_and(supported_version) =>
+        {
+            json!({
+                "protocolVersion": result["protocolVersion"],
+                "serverInfo": {"name": "Airlock MCP proxy", "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": { "tools": {} }
+            })
+        }
+        "tools/list" if result["tools"].is_array() => {
+            let mut list = json!({"tools": result["tools"]});
+            if result["nextCursor"].is_string() {
+                list["nextCursor"] = result["nextCursor"].clone();
+            }
+            list
+        }
+        "ping" => json!({}),
+        _ => return rpc_error(id, -32000, "Invalid upstream discovery result"),
+    };
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn read_line(reader: &mut impl BufRead) -> Result<Option<String>, String> {
+    let mut line = String::new();
+    let bytes = reader
+        .take(MAX_MESSAGE_BYTES + 1)
+        .read_line(&mut line)
+        .map_err(|e| format!("MCP read failed: {e}"))?;
+    if bytes as u64 > MAX_MESSAGE_BYTES {
+        return Err("MCP message is too large".to_owned());
+    }
+    Ok((bytes != 0).then_some(line))
 }
 
 fn write_json_line(out: &mut impl Write, val: &Value) -> Result<(), String> {
-    let s = serde_json::to_string(val).map_err(|e| format!("JSON encode error: {e}"))?;
-    out.write_all(s.as_bytes())
-        .and_then(|()| out.write_all(b"\n"))
+    serde_json::to_writer(&mut *out, val).map_err(|e| format!("JSON encode error: {e}"))?;
+    out.write_all(b"\n")
         .and_then(|()| out.flush())
-        .map_err(|e| format!("stdout write error: {e}"))
+        .map_err(|e| format!("MCP write failed: {e}"))
 }
 
-fn extract_mcp_text(resp: &Value) -> String {
-    let mut buf = String::new();
-    if let Some(items) = resp
-        .get("result")
-        .and_then(|r| r.get("content"))
-        .and_then(|c| c.as_array())
-    {
-        for item in items {
-            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                buf.push_str(t);
-                buf.push('\n');
-            }
-        }
-    }
-    buf
+fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn redact_mcp_response(resp: &mut Value) {
-    if let Some(items) = resp
-        .get_mut("result")
-        .and_then(|r| r.get_mut("content"))
-        .and_then(|c| c.as_array_mut())
-    {
-        for item in items {
-            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                let redacted = redact_secrets(t);
-                item["text"] = Value::String(redacted);
-            }
-        }
-    }
+fn tool_error(id: &Value, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "isError": true, "content": [{ "type": "text", "text": message }] }
+    })
 }
 
 pub fn format_self_healing_mcp_error(
@@ -213,29 +364,23 @@ pub fn format_self_healing_mcp_error(
     call: &ToolCall,
     dec: &Decision,
 ) -> Value {
-    let status = match dec.kind {
-        DecisionKind::RequireApproval => "APPROVAL_REQUIRED",
-        DecisionKind::Deny => "POLICY_DENIED",
-        DecisionKind::Allow => "ALLOWED",
+    let status = if dec.kind == DecisionKind::RequireApproval {
+        "APPROVAL_REQUIRED"
+    } else {
+        "POLICY_DENIED"
     };
-    let msg = format!(
-        "[{status}] violation={:?} rule={:?} resource={} action_hash={}. Remediation: {} To approve once, run: airlock approve --session {} --action-hash {} --scope both",
+    let mut msg = format!(
+        "[{status}] violation={:?} rule={:?} action_hash={}. {}",
         dec.violation,
         dec.rule_id,
-        call.resource.id,
         call.action_hash,
         dec.remediation
             .as_deref()
-            .unwrap_or("Adjust policy or request human approval."),
-        session_id,
-        call.action_hash
+            .unwrap_or("Check the Airlock policy.")
     );
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "isError": true,
-            "content": [{ "type": "text", "text": msg }]
-        }
-    })
+    if let Some(hint) = crate::store::approval_hint(session_id, &call.action_hash, dec) {
+        msg.push(' ');
+        msg.push_str(&hint);
+    }
+    tool_error(&id, &msg)
 }

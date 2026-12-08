@@ -1,26 +1,25 @@
-# Airlock Threat Model & Trusted Computing Base (TCB)
+# Airlock Threat Model and Trusted Computing Base
 
-## 1. Security Goals
+## Security goals
 
-Airlock protects autonomous AI agent sessions against:
-1. **Secret Exfiltration (Confidentiality):** An agent that reads sensitive data (`.env`, `~/.ssh`, API keys) must not transmit it to external sinks (`NetRequest`, public `McpCall`, `ShellExec` network).
-2. **Indirect Prompt-Injection Control Hijacking (Integrity):** An agent that ingests untrusted external data (webpages, third-party repos, PR comments) must not execute high-integrity side effects (`ShellExec`, `FsWrite`) without explicit human endorsement.
-3. **Delegation Privilege Escalation (OWASP ASI03):** Spawned subagents cannot exceed parent capabilities or bounded delegation depth.
-4. **Approval Token Replay:** Single-use HITL `ApprovalToken`s are bound to `(nonce, action_hash)` and invalidated immediately upon use.
+1. **Confidentiality.** A session that receives sensitive data cannot write to lower-clearance sinks through mediated calls without a valid declassification approval.
+2. **Integrity.** A session that receives untrusted data cannot write to higher-integrity sinks through mediated calls without a valid endorsement.
+3. **Delegation.** The evaluator bounds subagent capability and depth.
+4. **Single-use approval.** The runtime persists consumption under a per-session lock before dispatch. An approval is bound to the session, tool surface, resource, and operation arguments.
 
-## 2. Verification Boundary
+## Verification boundary
 
-| Layer | Assurance Method | Location |
-| :--- | :--- | :--- |
-| **Policy & 2D IFC Semantics** | Mechanically proved in Lean 4 (zero `sorry`s, standard axioms only) | `airlock-spec/Airlock/Thm/` |
-| **Rust Evaluator & Validator** | Continuously differentially fuzzed against compiled `airlock-oracle` | `airlock-diff/src/lib.rs` |
-| **Static Policy Auditing** | Lean-verified SMT-LIB2 encoding (`Airlock.SymCC`) + exact finite-domain checker | `airlock-core/src/audit.rs` |
-| **Runtime Adapters & OS Sandbox** | Integration + adversarial E2E tests | `airlock-runtime/tests/` |
+| Layer | Assurance | Location |
+|---|---|---|
+| Policy and information-flow semantics | Lean proofs over classified, ordered calls | `airlock-spec/Airlock/Thm/` |
+| Rust evaluator and validator | Differential tests against the Lean oracle | `airlock-diff/src/lib.rs` |
+| Policy auditing | Rust enumeration of modeled single-call inputs. Lean also emits SMT-LIB2 for separate analysis. | `airlock-core/src/audit.rs` and `Airlock/SymCC/` |
+| Runtime and sandbox | Integration tests for MCP, hook payloads, concurrent approvals, and platform-specific shell enforcement | `airlock-runtime/tests/` |
 
-## 3. Trusted Computing Base (TCB) Assumptions
+## Runtime assumptions
 
-The formal proofs in `airlock-spec` hold under the following TCB assumptions on `airlock-runtime`:
-1. **Honest Classification:** `classifier.rs` accurately tags tool calls as `is_source` / `is_sink` and resolves symlinks via `canonicalize_path` before policy evaluation.
-2. **OS Sandbox Enforcement:** For arbitrary `ShellExec`, `sandbox.rs` relies on macOS Seatbelt (`sandbox-exec`) or Linux Landlock/Bubblewrap to enforce network denial and workspace write confinement at the kernel boundary.
-3. **Secret Detection:** `detect_secrets` catches known credential prefixes; unknown secret formats rely on path-based classification (e.g., `.env`, `.ssh`, `credentials`).
-4. **Host Integrity:** The user's local filesystem outside the agent session (including `~/.airlock/sessions/` and `airlock.policy`) is trusted and not writable by the untrusted agent.
+- **Tool mapping and upstream trust.** Classification relies on accurate tool names, arguments, and resource labels. The operator configures a trusted stdio MCP server and prevents access outside the mediated client. Server launch and discovery metadata are trusted. Raw shell execution through the proxy and hooks is blocked.
+- **Tool results.** The proxy correlates responses and accepts supported text and structured content. Secret detection recognizes known credential patterns. It supplements resource labels. Claude hooks require a host that honors failure blocking and output replacement. The host can still capture original tool errors and telemetry.
+- **OS isolation.** The standalone macOS shell launcher confines writes to the selected workspace, protects the state directory, and denies network access. Unsupported platforms fail closed. Keep policy and hook configuration outside the agent's write access.
+- **Trusted state.** The operator controls the executable, policy files, state directory, session identifiers, and approval command. File locks coordinate cooperating processes. The state directory must be protected from direct agent access and kept on a filesystem that supports locking and atomic rename.
+- **Audit data.** Replay uses sanitized evaluator inputs. Command payloads and known sensitive identifiers are withheld. Protect audit files because they can still contain resource names and session activity.
