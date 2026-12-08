@@ -342,3 +342,126 @@ for line in sys.stdin:
         .unwrap();
     assert_eq!(final_st.label.conf, Conf::Secret);
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_is_blocked_outside_workspace() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let outside = dir.path().join("outside_secret.txt");
+    std::fs::write(&outside, "SECRET=123").expect("write outside");
+
+    let link = ws.join("escape_link");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+
+    let canon_ws = std::fs::canonicalize(&ws).expect("canon ws");
+    let policy_str = format!(
+        r#"permit(id = "allow-ws", actions = [FsRead], resources = [FilePath]) when {{ resource.prefix("{}") }};"#,
+        canon_ws.display()
+    );
+    let policies = parse_policy_dsl(&policy_str).expect("policies");
+    let store = SessionStore::new(dir.path().join("state")).expect("store");
+
+    let pre = handle_hook_json(
+        &store,
+        &policies,
+        HookHarness::Claude,
+        HookPhase::Pre,
+        &canon_ws.to_string_lossy(),
+        &json!({
+            "session_id": "sym-s1",
+            "tool_name": "read_file",
+            "tool_input": { "path": link.to_string_lossy() }
+        }),
+    )
+    .expect("hook pre");
+
+    assert_eq!(
+        pre["hookSpecificOutput"]["permissionDecision"],
+        json!("deny")
+    );
+    assert_eq!(
+        pre["hookSpecificOutput"]["airlockViolation"],
+        json!("DefaultDeny")
+    );
+}
+
+#[test]
+fn cli_status_hook_and_approve_binaries_work_end_to_end() {
+    let dir = TempDir::new().expect("tempdir");
+    let policy_path = dir.path().join("airlock.policy");
+    std::fs::write(&policy_path, TEST_POLICY).expect("write policy");
+    let bin = env!("CARGO_BIN_EXE_airlock-runtime");
+
+    // 1. `airlock status`
+    let st_out = Command::new(bin)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .arg("status")
+        .arg("--session")
+        .arg("cli-s1")
+        .output()
+        .expect("run status");
+    assert!(st_out.status.success());
+    let st_json: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_json["label"]["conf"], json!("Public"));
+
+    // 2. `airlock hook --harness claude --phase pre`
+    let mut hook_child = Command::new(bin)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .arg("hook")
+        .arg("--harness")
+        .arg("claude")
+        .arg("--phase")
+        .arg("pre")
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--workspace")
+        .arg("/workspace")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn hook");
+    {
+        let mut hin = hook_child.stdin.take().unwrap();
+        writeln!(
+            hin,
+            "{}",
+            json!({
+                "session_id": "cli-s1",
+                "tool_name": "read_file",
+                "tool_input": { "path": "/workspace/src/main.rs" }
+            })
+        )
+        .unwrap();
+    }
+    let hook_out = hook_child.wait_with_output().unwrap();
+    assert!(hook_out.status.success());
+    let hook_json: Value = serde_json::from_slice(&hook_out.stdout).unwrap();
+    assert_eq!(
+        hook_json["hookSpecificOutput"]["permissionDecision"],
+        json!("allow")
+    );
+    let action_hash = hook_json["hookSpecificOutput"]["actionHash"]
+        .as_str()
+        .unwrap();
+
+    // 3. `airlock approve`
+    let app_out = Command::new(bin)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .arg("approve")
+        .arg("--session")
+        .arg("cli-s1")
+        .arg("--action-hash")
+        .arg(action_hash)
+        .arg("--scope")
+        .arg("both")
+        .output()
+        .expect("run approve");
+    assert!(app_out.status.success());
+    let app_json: Value = serde_json::from_slice(&app_out.stdout).unwrap();
+    assert_eq!(app_json["action_hash"], json!(action_hash));
+}
