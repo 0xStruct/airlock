@@ -1,0 +1,10 @@
+name = "airlock-spec"
+version = "0.1.0"
+defaultTargets = ["Airlock", "airlock-oracle"]
+
+[[lean_lib]]
+name = "Airlock"
+
+[[lean_exe]]
+name = "airlock-oracle"
+root = "Main"

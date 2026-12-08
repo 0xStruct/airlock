@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://airlock.local/schema/ir.json",
+  "title": "Airlock Canonical IR",
+  "description": "Shared wire format between the Lean 4 formal oracle (airlock-spec) and the Rust production engine (airlock-core).",
+  "type": "object",
+  "$defs": {
+    "Conf": {
+      "type": "string",
+      "enum": ["Public", "Internal", "Secret"]
+    },
+    "Integ": {
+      "type": "string",
+      "enum": ["Untrusted", "Verified", "Trusted"]
+    },
+    "SecurityLabel": {
+      "type": "object",
+      "required": ["conf", "integ"],
+      "additionalProperties": false,
+      "properties": {
+        "conf": { "$ref": "#/$defs/Conf" },
+        "integ": { "$ref": "#/$defs/Integ" }
+      }
+    },
+    "ActionKind": {
+      "type": "string",
+      "enum": [
+        "FsRead",
+        "FsWrite",
+        "NetRequest",
+        "ShellExec",
+        "McpCall",
+        "SubagentSpawn",
+        "Declassify",
+        "Endorse"
+      ]
+    },
+    "Action": {
+      "type": "object",
+      "required": ["kind", "name"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "$ref": "#/$defs/ActionKind" },
+        "name": { "type": "string" }
+      }
+    },
+    "ResourceKind": {
+      "type": "string",
+      "enum": ["FilePath", "Host", "McpTool", "Repo", "Command"]
+    },
+    "Resource": {
+      "type": "object",
+      "required": ["kind", "id", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "$ref": "#/$defs/ResourceKind" },
+        "id": { "type": "string" },
+        "label": { "$ref": "#/$defs/SecurityLabel" }
+      }
+    },
+    "Principal": {
+      "type": "object",
+      "required": ["id", "origin_user", "depth", "max_depth", "caps"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "origin_user": { "type": "string" },
+        "depth": { "type": "integer", "minimum": 0 },
+        "max_depth": { "type": "integer", "minimum": 0 },
+        "caps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ActionKind" }
+        }
+      }
+    },
+    "ApprovalScope": {
+      "type": "string",
+      "enum": ["Declassify", "Endorse", "Both"]
+    },
+    "ApprovalToken": {
+      "type": "object",
+      "required": ["nonce", "action_hash", "scope", "target_label"],
+      "additionalProperties": false,
+      "properties": {
+        "nonce": { "type": "string" },
+        "action_hash": { "type": "string" },
+        "scope": { "$ref": "#/$defs/ApprovalScope" },
+        "target_label": { "$ref": "#/$defs/SecurityLabel" }
+      }
+    },
+    "SessionState": {
+      "type": "object",
+      "required": ["principal", "label", "approvals", "used_nonces"],
+      "additionalProperties": false,
+      "properties": {
+        "principal": { "$ref": "#/$defs/Principal" },
+        "label": { "$ref": "#/$defs/SecurityLabel" },
+        "approvals": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ApprovalToken" }
+        },
+        "used_nonces": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "Effect": {
+      "type": "string",
+      "enum": ["Permit", "Forbid", "RequireApproval"]
+    },
+    "PolicyCond": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "SessionConfAtLeast",
+            "SessionIntegAtMost",
+            "ResourcePrefix",
+            "And",
+            "Or",
+            "Not"
+          ]
+        },
+        "conf": { "$ref": "#/$defs/Conf" },
+        "integ": { "$ref": "#/$defs/Integ" },
+        "prefix": { "type": "string" },
+        "lhs": { "$ref": "#/$defs/PolicyCond" },
+        "rhs": { "$ref": "#/$defs/PolicyCond" },
+        "inner": { "$ref": "#/$defs/PolicyCond" }
+      }
+    },
+    "Policy": {
+      "type": "object",
+      "required": ["id", "effect", "action_kinds", "resource_kinds", "cond"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "effect": { "$ref": "#/$defs/Effect" },
+        "action_kinds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ActionKind" }
+        },
+        "resource_kinds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ResourceKind" }
+        },
+        "cond": { "$ref": "#/$defs/PolicyCond" }
+      }
+    },
+    "ToolCall": {
+      "type": "object",
+      "required": ["action", "resource", "action_hash", "is_sink", "is_source"],
+      "additionalProperties": false,
+      "properties": {
+        "action": { "$ref": "#/$defs/Action" },
+        "resource": { "$ref": "#/$defs/Resource" },
+        "action_hash": { "type": "string" },
+        "is_sink": { "type": "boolean" },
+        "is_source": { "type": "boolean" },
+        "approval_nonce": { "type": ["string", "null"] }
+      }
+    },
+    "ResultMeta": {
+      "type": "object",
+      "required": ["label", "contains_secret"],
+      "additionalProperties": false,
+      "properties": {
+        "label": { "$ref": "#/$defs/SecurityLabel" },
+        "contains_secret": { "type": "boolean" }
+      }
+    },
+    "DenyViolation": {
+      "type": "string",
+      "enum": [
+        "MissingCapability",
+        "ExplicitForbid",
+        "DefaultDeny",
+        "ConfidentialityExfiltration",
+        "IntegrityViolation",
+        "DelegationDepthExceeded",
+        "InvalidApprovalToken"
+      ]
+    },
+    "Decision": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["Allow", "Deny", "RequireApproval"]
+        },
+        "rule_id": { "type": ["string", "null"] },
+        "violation": {
+          "oneOf": [
+            { "$ref": "#/$defs/DenyViolation" },
+            { "type": "null" }
+          ]
+        },
+        "remediation": { "type": ["string", "null"] }
+      }
+    },
+    "OutputAction": {
+      "type": "string",
+      "enum": ["PassThrough", "RedactSecrets"]
+    },
+    "OracleStepRequest": {
+      "type": "object",
+      "required": ["call", "result"],
+      "additionalProperties": false,
+      "properties": {
+        "call": { "$ref": "#/$defs/ToolCall" },
+        "result": { "$ref": "#/$defs/ResultMeta" }
+      }
+    },
+    "OracleTraceRequest": {
+      "type": "object",
+      "required": ["state", "policies", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "state": { "$ref": "#/$defs/SessionState" },
+        "policies": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Policy" }
+        },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OracleStepRequest" }
+        }
+      }
+    },
+    "OracleStepResponse": {
+      "type": "object",
+      "required": ["decision", "output_action", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "decision": { "$ref": "#/$defs/Decision" },
+        "output_action": { "$ref": "#/$defs/OutputAction" },
+        "state": { "$ref": "#/$defs/SessionState" }
+      }
+    },
+    "OracleTraceResponse": {
+      "type": "object",
+      "required": ["results", "final_state"],
+      "additionalProperties": false,
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OracleStepResponse" }
+        },
+        "final_state": { "$ref": "#/$defs/SessionState" }
+      }
+    }
+  }
+}
