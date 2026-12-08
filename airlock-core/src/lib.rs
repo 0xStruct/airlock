@@ -194,4 +194,75 @@ mod tests {
                 == DecisionKind::Deny
         );
     }
+
+    #[test]
+    fn policy_dsl_compound_and_validator_edge_cases() {
+        let dsl = r#"
+            # Comment line
+            forbid(id = "f1", actions = [NetRequest, ShellExec], resources = [Host, Command])
+              when { (session.conf >= Secret || session.integ <= Untrusted) && !resource.prefix("localhost") };
+            require_approval(id = "r1", actions = [FsWrite], resources = [FilePath]);
+        "#;
+        let pols = parse_policy_dsl(dsl).expect("valid compound DSL");
+        assert_eq!(pols.len(), 2);
+        assert!(validate_policy_set(&pols).is_empty());
+
+        let mut dup = pols.clone();
+        dup.push(pols[0].clone());
+        let errs = validate_policy_set(&dup);
+        assert!(!errs.is_empty());
+
+        assert!(parse_policy_dsl("unknown_kw(id = \"x\");").is_err());
+    }
+
+    #[test]
+    fn evaluator_throughput_is_sub_millisecond() {
+        let pols = parse_policy_dsl(
+            r#"permit(id = "p", actions = [FsRead], resources = [FilePath]) when { resource.prefix("/workspace") };"#,
+        )
+        .expect("dsl");
+        let state = SessionState {
+            principal: Principal {
+                id: "agent".to_owned(),
+                origin_user: "alice".to_owned(),
+                depth: 0,
+                max_depth: 3,
+                caps: vec![ActionKind::FsRead],
+            },
+            label: SecurityLabel::CLEAN,
+            approvals: vec![],
+            used_nonces: vec![],
+        };
+        let step = TraceStep {
+            call: ToolCall {
+                action: Action {
+                    kind: ActionKind::FsRead,
+                    name: "fs:read".to_owned(),
+                },
+                resource: Resource {
+                    kind: ResourceKind::FilePath,
+                    id: "/workspace/main.rs".to_owned(),
+                    label: SecurityLabel::CLEAN,
+                },
+                action_hash: "h1".to_owned(),
+                is_sink: false,
+                is_source: true,
+                approval_nonce: None,
+            },
+            result: ResultMeta {
+                label: SecurityLabel::CLEAN,
+                contains_secret: false,
+            },
+        };
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            let r = super::eval::eval_step(&state, &pols, &step);
+            assert_eq!(r.decision.kind, DecisionKind::Allow);
+        }
+        assert!(
+            start.elapsed().as_millis() < 500,
+            "10k eval_step took too long: {:?}",
+            start.elapsed()
+        );
+    }
 }

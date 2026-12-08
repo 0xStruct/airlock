@@ -8,14 +8,16 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use airlock_core::eval::eval_trace;
+use airlock_core::eval::{eval_trace, spawn_subagent};
 use airlock_core::lattice::{Conf, Integ, SecurityLabel};
+use airlock_core::policy_dsl::validate_policy_set;
 use airlock_core::types::{
-    Action, ActionKind, ApprovalScope, ApprovalToken, Effect, OracleTraceRequest, Policy,
-    PolicyCond, Principal, Resource, ResourceKind, ResultMeta, SessionState, ToolCall, TraceResult,
-    TraceStep,
+    Action, ActionKind, ApprovalScope, ApprovalToken, Decision, Effect, OracleTraceRequest, Policy,
+    PolicyCond, Principal, Resource, ResourceKind, ResultMeta, SessionState, SubagentRequest,
+    ToolCall, TraceResult, TraceStep,
 };
 use proptest::prelude::*;
+use serde_json::json;
 
 /// Persistent handle to the compiled Lean 4 `airlock-oracle` binary.
 pub struct OracleProcess {
@@ -76,6 +78,71 @@ impl OracleProcess {
         }
         serde_json::from_str::<TraceResult>(resp_line.trim())
             .map_err(|e| format!("oracle JSON decode error: {e} (line: {resp_line})"))
+    }
+
+    pub fn eval_spawn(
+        &mut self,
+        state: &SessionState,
+        req: &SubagentRequest,
+    ) -> Result<(Decision, Option<SessionState>), String> {
+        let mut line = serde_json::to_string(&json!({
+            "op": "spawn",
+            "state": state,
+            "req": req,
+        }))
+        .map_err(|e| format!("serialize error: {e}"))?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("oracle write error: {e}"))?;
+        let mut resp_line = String::new();
+        if self
+            .stdout
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("oracle read error: {e}"))?
+            == 0
+        {
+            return Err("airlock-oracle closed stdout unexpectedly".to_owned());
+        }
+        let val: serde_json::Value = serde_json::from_str(resp_line.trim())
+            .map_err(|e| format!("oracle spawn decode error: {e} (line: {resp_line})"))?;
+        let decision: Decision = serde_json::from_value(val["decision"].clone())
+            .map_err(|e| format!("decision decode error: {e}"))?;
+        let child: Option<SessionState> = serde_json::from_value(val["child"].clone())
+            .map_err(|e| format!("child decode error: {e}"))?;
+        Ok((decision, child))
+    }
+
+    pub fn eval_validate(&mut self, policies: &[Policy]) -> Result<(bool, usize), String> {
+        let mut line = serde_json::to_string(&json!({
+            "op": "validate",
+            "policies": policies,
+        }))
+        .map_err(|e| format!("serialize error: {e}"))?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("oracle write error: {e}"))?;
+        let mut resp_line = String::new();
+        if self
+            .stdout
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("oracle read error: {e}"))?
+            == 0
+        {
+            return Err("airlock-oracle closed stdout unexpectedly".to_owned());
+        }
+        let val: serde_json::Value = serde_json::from_str(resp_line.trim())
+            .map_err(|e| format!("oracle validate decode error: {e} (line: {resp_line})"))?;
+        let valid = val["valid"]
+            .as_bool()
+            .ok_or_else(|| "missing valid bool".to_owned())?;
+        let error_count = val["error_count"]
+            .as_u64()
+            .ok_or_else(|| "missing error_count".to_owned())? as usize;
+        Ok((valid, error_count))
     }
 }
 
@@ -337,9 +404,95 @@ pub fn run_differential_campaign(cases: u32) -> Result<(), String> {
         .map_err(|e| format!("differential mismatch: {e}"))
 }
 
+pub fn arb_subagent_req() -> impl Strategy<Value = SubagentRequest> {
+    (0u64..=5, prop::collection::vec(arb_action_kind(), 0..=6)).prop_map(
+        |(max_depth, requested_caps)| SubagentRequest {
+            id: "subagent".to_owned(),
+            max_depth,
+            requested_caps,
+        },
+    )
+}
+
+pub fn run_spawn_differential_campaign(cases: u32) -> Result<(), String> {
+    let oracle = std::cell::RefCell::new(OracleProcess::spawn()?);
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases,
+        max_shrink_iters: 200,
+        ..proptest::test_runner::Config::default()
+    });
+    let strat = (arb_session_state(), arb_subagent_req());
+    runner
+        .run(&strat, |(state, req)| {
+            let lean_res = oracle
+                .borrow_mut()
+                .eval_spawn(&state, &req)
+                .map_err(|e| TestCaseError::fail(format!("oracle failed: {e}")))?;
+            let rust_res = spawn_subagent(&state, &req);
+            prop_assert_eq!(rust_res, lean_res);
+            Ok(())
+        })
+        .map_err(|e| format!("spawn differential mismatch: {e}"))
+}
+
+pub fn run_validate_differential_campaign(cases: u32) -> Result<(), String> {
+    let oracle = std::cell::RefCell::new(OracleProcess::spawn()?);
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases,
+        max_shrink_iters: 200,
+        ..proptest::test_runner::Config::default()
+    });
+    let maybe_invalid_policy = (
+        prop_oneof![
+            Just("".to_owned()),
+            Just("p1".to_owned()),
+            Just("p2".to_owned()),
+        ],
+        prop_oneof![
+            Just(Effect::Permit),
+            Just(Effect::Forbid),
+            Just(Effect::RequireApproval)
+        ],
+        prop::collection::vec(arb_action_kind(), 0..=2),
+        prop::collection::vec(arb_resource_kind(), 0..=2),
+        prop_oneof![
+            Just(PolicyCond::Always),
+            Just(PolicyCond::ResourcePrefix {
+                prefix: "".to_owned()
+            }),
+            Just(PolicyCond::ResourcePrefix {
+                prefix: "/workspace".to_owned()
+            }),
+        ],
+    )
+        .prop_map(|(id, effect, action_kinds, resource_kinds, cond)| Policy {
+            id,
+            effect,
+            action_kinds,
+            resource_kinds,
+            cond,
+        });
+    let strat = prop::collection::vec(maybe_invalid_policy, 0..=6);
+    runner
+        .run(&strat, |policies| {
+            let (lean_valid, lean_errs) = oracle
+                .borrow_mut()
+                .eval_validate(&policies)
+                .map_err(|e| TestCaseError::fail(format!("oracle failed: {e}")))?;
+            let rust_errs = validate_policy_set(&policies);
+            prop_assert_eq!(rust_errs.is_empty(), lean_valid);
+            prop_assert_eq!(rust_errs.len(), lean_errs);
+            Ok(())
+        })
+        .map_err(|e| format!("validate differential mismatch: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::run_differential_campaign;
+    use super::{
+        run_differential_campaign, run_spawn_differential_campaign,
+        run_validate_differential_campaign,
+    };
 
     #[test]
     fn differential_rust_matches_lean_oracle() {
@@ -348,5 +501,15 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(500);
         run_differential_campaign(cases).expect("differential campaign must pass");
+    }
+
+    #[test]
+    fn differential_spawn_subagent_matches_lean_oracle() {
+        run_spawn_differential_campaign(500).expect("spawn differential campaign must pass");
+    }
+
+    #[test]
+    fn differential_validate_policy_set_matches_lean_oracle() {
+        run_validate_differential_campaign(500).expect("validate differential campaign must pass");
     }
 }
