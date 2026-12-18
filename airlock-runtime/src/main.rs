@@ -43,6 +43,9 @@ enum PhaseArg {
     Pre,
     Post,
     Failed,
+    Denied,
+    Batch,
+    Guard,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -164,15 +167,15 @@ enum Commands {
 
 fn main() {
     let cli = Cli::parse();
-    let blocking_pre_hook = matches!(
+    let blocking_hook = matches!(
         &cli.command,
         Commands::Hook {
             harness: HarnessArg::Claude,
-            phase: PhaseArg::Pre,
+            phase: PhaseArg::Pre | PhaseArg::Batch | PhaseArg::Guard,
             ..
         }
     );
-    let error_status = if blocking_pre_hook { 2 } else { 1 };
+    let error_status = if blocking_hook { 2 } else { 1 };
     let state_dir = cli.state_dir.unwrap_or_else(SessionStore::default_root);
     let store = match SessionStore::new(state_dir) {
         Ok(s) => s,
@@ -216,6 +219,9 @@ fn main() {
                 PhaseArg::Pre => HookPhase::Pre,
                 PhaseArg::Post => HookPhase::Post,
                 PhaseArg::Failed => HookPhase::Failed,
+                PhaseArg::Denied => HookPhase::Denied,
+                PhaseArg::Batch => HookPhase::Batch,
+                PhaseArg::Guard => HookPhase::Guard,
             };
             let policies = if p == HookPhase::Pre {
                 load_policies_from_path(&policy)
@@ -226,6 +232,9 @@ fn main() {
             policies
                 .and_then(|pols| handle_hook_json(&store, &pols, h, p, &workspace, &payload))
                 .and_then(|out| {
+                    if p == HookPhase::Guard && out.as_object().is_some_and(|out| out.is_empty()) {
+                        return Ok(());
+                    }
                     let s = serde_json::to_string(&out)
                         .map_err(|e| format!("JSON encode error: {e}"))?;
                     println!("{s}");

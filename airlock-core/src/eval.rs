@@ -213,23 +213,21 @@ pub fn post_eval(
     pending: &PendingOp,
     res: &ResultMeta,
 ) -> (OutputAction, SessionState) {
-    let (next_approvals, next_used) = match &pending.consumed_nonce {
-        None => (state.approvals.clone(), state.used_nonces.clone()),
-        Some(nonce) => {
-            let approvals = state
-                .approvals
-                .iter()
-                .filter(|t| t.nonce != *nonce)
-                .cloned()
-                .collect();
-            let mut used = Vec::with_capacity(state.used_nonces.len() + 1);
-            used.push(nonce.clone());
-            used.extend(state.used_nonces.iter().cloned());
-            (approvals, used)
-        }
-    };
+    let (output, mut next_state) = apply_result_taint(state, pending.call.is_source, res);
+    if let Some(nonce) = &pending.consumed_nonce {
+        next_state.approvals.retain(|token| token.nonce != *nonce);
+        next_state.used_nonces.insert(0, nonce.clone());
+    }
+    (output, next_state)
+}
 
-    let base_label = if pending.call.is_source {
+/// Evaluates result taint when approval consumption has already been persisted.
+pub fn apply_result_taint(
+    state: &SessionState,
+    is_source: bool,
+    res: &ResultMeta,
+) -> (OutputAction, SessionState) {
+    let base_label = if is_source {
         state.label.taint_combine(res.label)
     } else {
         state.label
@@ -250,10 +248,8 @@ pub fn post_eval(
     (
         out_action,
         SessionState {
-            principal: state.principal.clone(),
             label: final_label,
-            approvals: next_approvals,
-            used_nonces: next_used,
+            ..state.clone()
         },
     )
 }

@@ -1,18 +1,50 @@
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::types::{ActionKind, ResourceKind};
 
-/// Lexically normalizes a filesystem path, collapsing `.`, `..`, and redundant separators.
-/// If the path exists on disk, resolves symlinks via `std::fs::canonicalize` to prevent
-/// symlink-escape attacks.
+/// Normalizes a path for display, with a lexical fallback when resolution fails.
 pub fn canonicalize_path(raw: &str) -> String {
     let p = Path::new(raw);
-    if let Ok(resolved) = std::fs::canonicalize(p) {
-        return resolved.to_string_lossy().into_owned();
+    fs::canonicalize(p)
+        .unwrap_or_else(|_| lexical_normalize(p))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Resolves existing ancestors before appending any components that do not exist yet.
+pub fn resolve_file_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut candidate = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(candidate) {
+            Ok(mut resolved) => {
+                if !missing.is_empty() && !fs::metadata(&resolved)?.is_dir() {
+                    return Err(ErrorKind::NotADirectory.into());
+                }
+                resolved.extend(missing.into_iter().rev());
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                match fs::symlink_metadata(candidate) {
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                    // An existing entry with an unresolved target cannot be treated as absent.
+                    Ok(_) => return Err(err),
+                }
+                let Some((parent, name)) = candidate.parent().zip(candidate.file_name()) else {
+                    return Err(err);
+                };
+                missing.push(name);
+                candidate = parent;
+            }
+            Err(err) => return Err(err),
+        }
     }
-    lexical_normalize(p).to_string_lossy().into_owned()
 }
 
 pub fn lexical_normalize(path: &Path) -> PathBuf {

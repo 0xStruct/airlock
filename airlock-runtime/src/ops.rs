@@ -76,9 +76,15 @@ pub fn init_workspace_with_state(
     };
     let claude_hooks = json!({
         "hooks": {
+            "SessionStart": [{ "matcher": "startup|clear|fork", "hooks": [hook("guard")] }],
+            "UserPromptSubmit": [{ "hooks": [hook("guard")] }],
+            "PreCompact": [{ "hooks": [hook("guard")] }],
             "PreToolUse": [{ "hooks": [hook("pre")] }],
+            "PreSkillShellCommand": [{ "hooks": [hook("pre")] }],
             "PostToolUse": [{ "hooks": [hook("post")] }],
-            "PostToolUseFailure": [{ "hooks": [hook("failed")] }]
+            "PostToolUseFailure": [{ "hooks": [hook("failed")] }],
+            "PermissionDenied": [{ "hooks": [hook("denied")] }],
+            "PostToolBatch": [{ "hooks": [hook("batch")] }]
         }
     });
     let hooks_path = out_dir.join("airlock-claude-hooks.json");

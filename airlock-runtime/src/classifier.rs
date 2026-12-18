@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use airlock_core::canon::{canonicalize_host, canonicalize_path, detect_secrets, hash_operation};
+use airlock_core::canon::{canonicalize_host, detect_secrets, hash_operation, resolve_file_path};
 use airlock_core::lattice::{Conf, Integ, SecurityLabel};
 use airlock_core::types::{Action, ActionKind, Resource, ResourceKind, ResultMeta, ToolCall};
 use serde_json::{Value, json};
@@ -13,14 +13,16 @@ pub(crate) fn classify_tool_call(
     workspace: &str,
     cwd: &Path,
     scope: &Value,
-) -> ToolCall {
+) -> Result<ToolCall, String> {
     let lower = tool_name.to_ascii_lowercase();
     let approval_nonce = args
         .get("_airlock_nonce")
         .and_then(|v| v.as_str())
         .map(str::to_owned);
 
-    let (action_kind, res_kind, raw_res, is_source, is_sink) = if lower.contains("bash")
+    let claude_monitor = lower == "monitor" && scope[0] == "hook" && scope[1] == "claude";
+    let (action_kind, res_kind, raw_res, is_source, is_sink) = if claude_monitor
+        || lower.contains("bash")
         || lower.contains("shell")
         || lower.contains("exec")
         || lower.contains("command")
@@ -35,22 +37,18 @@ pub(crate) fn classify_tool_call(
             true,
         )
     } else if lower.contains("read") || lower == "cat" || lower == "view_file" || lower == "grep" {
-        let p = extract_str(args, &["path", "file_path", "file", "target"])
-            .unwrap_or_else(|| workspace.to_owned());
         (
             ActionKind::FsRead,
             ResourceKind::FilePath,
-            canonicalize_path(&cwd.join(p).to_string_lossy()),
+            file_resource(args, workspace, cwd)?,
             true,
             false,
         )
     } else if lower.contains("write") || lower.contains("edit") || lower.contains("delete") {
-        let p = extract_str(args, &["path", "file_path", "file", "target"])
-            .unwrap_or_else(|| workspace.to_owned());
         (
             ActionKind::FsWrite,
             ResourceKind::FilePath,
-            canonicalize_path(&cwd.join(p).to_string_lossy()),
+            file_resource(args, workspace, cwd)?,
             false,
             true,
         )
@@ -96,7 +94,7 @@ pub(crate) fn classify_tool_call(
     ]);
     let action_hash = hash_operation(operation.to_string().as_bytes());
 
-    ToolCall {
+    Ok(ToolCall {
         action: Action {
             kind: action_kind,
             name: tool_name.to_owned(),
@@ -110,7 +108,17 @@ pub(crate) fn classify_tool_call(
         is_sink,
         is_source,
         approval_nonce,
-    }
+    })
+}
+
+fn file_resource(args: &Value, workspace: &str, cwd: &Path) -> Result<String, String> {
+    let path = extract_str(args, &["path", "file_path", "file", "target"])
+        .unwrap_or_else(|| workspace.to_owned());
+    resolve_file_path(&cwd.join(path))
+        .map_err(|err| format!("Airlock could not resolve the file resource: {err}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Airlock file resource must resolve to a UTF-8 path".to_owned())
 }
 
 pub fn classify_resource_label(
@@ -171,14 +179,18 @@ pub fn classify_resource_label(
 
 /// Builds `ResultMeta` from raw tool output text, elevating confidentiality if secrets are found.
 pub fn classify_result_meta(call: &ToolCall, output_text: &str) -> ResultMeta {
+    classify_output(call.resource.label, output_text)
+}
+
+pub(crate) fn classify_output(resource_label: SecurityLabel, output_text: &str) -> ResultMeta {
     let has_secret = detect_secrets(output_text);
     let label = if has_secret {
         SecurityLabel {
             conf: Conf::Secret,
-            integ: call.resource.label.integ,
+            integ: resource_label.integ,
         }
     } else {
-        call.resource.label
+        resource_label
     };
     ResultMeta {
         label,

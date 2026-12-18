@@ -181,7 +181,10 @@ fn handle_tool_call(
             "Invalid tool arguments or approval nonce",
         ));
     }
-    let mut call = classify_tool_call(tool_name, &args, ctx.workspace, ctx.cwd, ctx.scope);
+    let mut call = match classify_tool_call(tool_name, &args, ctx.workspace, ctx.cwd, ctx.scope) {
+        Ok(call) => call,
+        Err(reason) => return Ok(rpc_error(id, -32602, &reason)),
+    };
     let mut session = ctx
         .store
         .lock_session(ctx.session_id, "mcp-user", all_default_caps())?;

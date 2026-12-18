@@ -128,12 +128,27 @@ struct SessionData {
     state: SessionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_hook: Option<HookReservation>,
+    #[serde(default)]
+    transcript_quarantined: bool,
+    #[serde(default)]
+    claude_fresh_history_admitted: bool,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct HookReservation {
     pub tool_use_id: String,
     pub action_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_context: Option<HookResultContext>,
+    #[serde(default)]
+    pub awaiting_redaction: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HookResultContext {
+    pub request_hash: String,
+    pub resource_label: SecurityLabel,
+    pub is_source: bool,
 }
 
 pub(crate) struct LockedSession {
@@ -149,6 +164,39 @@ impl LockedSession {
 
     pub(crate) fn pending_hook(&self) -> Option<&HookReservation> {
         self.data.pending_hook.as_ref()
+    }
+
+    pub(crate) fn transcript_quarantined(&self) -> bool {
+        self.data.transcript_quarantined
+    }
+
+    pub(crate) fn claude_fresh_history_admitted(&self) -> bool {
+        self.data.claude_fresh_history_admitted
+    }
+
+    pub(crate) fn admit_fresh_claude_history(&mut self) -> Result<(), String> {
+        // Older startup clearances could have admitted unverified forks.
+        self.data.claude_fresh_history_admitted = true;
+        self.save()
+    }
+
+    pub(crate) fn quarantine_transcript(&mut self, state: SessionState) -> Result<(), String> {
+        self.data.transcript_quarantined = true;
+        self.complete(state)
+    }
+
+    pub(crate) fn await_redaction_verification(
+        &mut self,
+        state: SessionState,
+    ) -> Result<(), String> {
+        let reservation = self
+            .data
+            .pending_hook
+            .as_mut()
+            .ok_or("cannot await redaction verification without a hook reservation")?;
+        reservation.awaiting_redaction = true;
+        self.data.state = state;
+        self.save()
     }
 
     /// Persist consumption before an authorized operation can be dispatched.
@@ -174,6 +222,10 @@ impl LockedSession {
 
     pub(crate) fn complete(&mut self, state: SessionState) -> Result<(), String> {
         self.data.state = state;
+        self.clear_hook()
+    }
+
+    pub(crate) fn clear_hook(&mut self) -> Result<(), String> {
         self.data.pending_hook = None;
         self.save()
     }
@@ -299,6 +351,8 @@ impl SessionStore {
                     used_nonces: Vec::new(),
                 },
                 pending_hook: None,
+                transcript_quarantined: false,
+                claude_fresh_history_admitted: false,
             },
             Err(e) => return Err(format!("failed to read session: {e}")),
         };

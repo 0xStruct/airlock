@@ -60,6 +60,14 @@ hello"});
             .contains("[REDACTED")
     );
     assert!(!output.to_string().contains("sk-ant-test-only"));
+    read["tool_response"] = output["updatedToolOutput"]["contents"].clone();
+    hook(
+        HookPhase::Batch,
+        &json!({
+            "session_id": "hook-session", "hook_event_name": "PostToolBatch", "tool_calls": [read]
+        }),
+    )
+    .unwrap();
 
     let mut fetch = json!({
         "session_id": "hook-session", "tool_use_id": "fetch-1", "tool_name": "fetch",
@@ -301,6 +309,358 @@ fn symlink_escape_is_blocked_outside_workspace() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn new_file_writes_are_checked_against_the_resolved_parent() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join("outside")).unwrap();
+    std::os::unix::fs::symlink(outside.join("absent"), workspace.join("dangling")).unwrap();
+    let workspace = std::fs::canonicalize(workspace).unwrap();
+    let policies = parse_policy_dsl(&format!(
+        r#"permit(id = "workspace-writes", actions = [FsWrite], resources = [FilePath])
+            when {{ resource.prefix("{}/") }};"#,
+        workspace.display()
+    ))
+    .unwrap();
+    let store = SessionStore::new(dir.path().join("state")).unwrap();
+    let pre = |path| {
+        handle_hook_json(
+            &store,
+            &policies,
+            HookHarness::Claude,
+            HookPhase::Pre,
+            workspace.to_str().unwrap(),
+            &json!({"session_id": "write", "tool_use_id": "write-1",
+                    "tool_name": "Write", "tool_input": {"file_path": path}}),
+        )
+    };
+
+    assert_eq!(
+        pre("outside/new-directory/new.txt").unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    assert!(pre("dangling/new.txt").is_err());
+    assert!(pre("unresolved/../new.txt").is_err());
+    assert_eq!(
+        pre("new-directory/new.txt").unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "allow"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_hooks_use_the_original_classification_after_a_path_changes() {
+    let dir = TempDir::new().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let target = workspace.join("secret-data.txt");
+    let alias = workspace.join("alias.txt");
+    std::fs::write(&target, "ordinary test text").unwrap();
+    let store = SessionStore::new(workspace.join("state")).unwrap();
+    let policies = parse_policy_dsl(
+        r#"permit(id = "local", actions = [FsRead, FsWrite], resources = [FilePath]);"#,
+    )
+    .unwrap();
+    let hook = |phase, payload: &Value| {
+        handle_hook_json(
+            &store,
+            &policies,
+            HookHarness::Claude,
+            phase,
+            workspace.to_str().unwrap(),
+            payload,
+        )
+    };
+
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let delete = json!({"session_id": "delete", "tool_use_id": "delete-1",
+        "tool_name": "delete_file", "tool_input": {"path": alias}});
+    assert_eq!(
+        hook(HookPhase::Pre, &delete).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "allow"
+    );
+    std::fs::remove_file(&alias).unwrap();
+    let mut deleted = delete.clone();
+    deleted["tool_response"] = json!("Removed the alias.");
+    hook(HookPhase::Post, &deleted).unwrap();
+    assert_eq!(
+        hook(HookPhase::Pre, &delete).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "allow"
+    );
+
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let mut read = json!({"session_id": "read", "tool_use_id": "read-1",
+        "tool_name": "Read", "tool_input": {"path": alias}});
+    assert_eq!(
+        hook(HookPhase::Pre, &read).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "allow"
+    );
+    std::fs::remove_file(&alias).unwrap();
+    read["tool_response"] = json!("ordinary test text");
+    let batch =
+        json!({"session_id": "read", "hook_event_name": "PostToolBatch", "tool_calls": [read]});
+    assert_eq!(hook(HookPhase::Batch, &batch).unwrap(), json!({}));
+    let state = store
+        .load_or_init("read", "hook-user", all_default_caps())
+        .unwrap();
+    assert_eq!(state.label.conf, Conf::Secret);
+}
+
+#[test]
+fn claude_terminal_events_reconcile_only_the_matching_reservation() {
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::new(dir.path()).unwrap();
+    let policies = parse_policy_dsl(
+        r#"require_approval(id = "read", actions = [FsRead], resources = [FilePath]);"#,
+    )
+    .unwrap();
+    let hook = |phase, payload: &Value| {
+        handle_hook_json(
+            &store,
+            &policies,
+            HookHarness::Claude,
+            phase,
+            "/workspace",
+            payload,
+        )
+    };
+    let read = json!({
+        "session_id": "terminal", "tool_use_id": "read-1", "tool_name": "Read",
+        "tool_input": {"file_path": "/workspace/doc.md"}
+    });
+    let pre = hook(HookPhase::Pre, &read).unwrap();
+    let hash = hook_action_hash(&pre);
+    let approval = store
+        .mint_approval(
+            "terminal",
+            hash,
+            ApprovalScope::Endorse,
+            SecurityLabel::CLEAN,
+        )
+        .unwrap();
+    assert_eq!(
+        hook(HookPhase::Pre, &read).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "allow"
+    );
+
+    let mut denial = read.clone();
+    denial["hook_event_name"] = json!("PermissionDenied");
+    denial["tool_input"]["file_path"] = json!("/workspace/other.md");
+    hook(HookPhase::Denied, &denial).unwrap();
+    assert!(hook(HookPhase::Pre, &read).is_err());
+    denial["tool_input"] = read["tool_input"].clone();
+    hook(HookPhase::Denied, &denial).unwrap();
+    assert_eq!(
+        hook(HookPhase::Pre, &read).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    let state = || {
+        store
+            .load_or_init("terminal", "hook-user", all_default_caps())
+            .unwrap()
+    };
+    assert_eq!(state().used_nonces, vec![approval.nonce]);
+    assert_eq!(state().label, SecurityLabel::CLEAN);
+
+    store
+        .mint_approval(
+            "terminal",
+            hash,
+            ApprovalScope::Endorse,
+            SecurityLabel::CLEAN,
+        )
+        .unwrap();
+    let mut next_read = read.clone();
+    next_read["tool_use_id"] = json!("read-2");
+    assert_eq!(
+        hook(HookPhase::Pre, &next_read).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "allow"
+    );
+    let mut batch = json!({
+        "session_id": "terminal", "hook_event_name": "PostToolBatch", "tool_calls": [read]
+    });
+    hook(HookPhase::Batch, &batch).unwrap();
+    assert!(hook(HookPhase::Pre, &next_read).is_err());
+    batch["tool_calls"][0] = next_read.clone();
+    assert!(hook(HookPhase::Batch, &batch).is_err());
+    assert!(hook(HookPhase::Pre, &next_read).is_err());
+    batch["tool_calls"][0]["tool_response"] = json!("Claude did not allow this call");
+    hook(HookPhase::Batch, &batch).unwrap();
+    assert_eq!(
+        hook(HookPhase::Pre, &next_read).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    assert_eq!(state().label.conf, Conf::Internal);
+
+    store
+        .mint_approval(
+            "terminal",
+            hash,
+            ApprovalScope::Endorse,
+            SecurityLabel::CLEAN,
+        )
+        .unwrap();
+    let mut last_read = next_read;
+    last_read["tool_use_id"] = json!("read-3");
+    hook(HookPhase::Pre, &last_read).unwrap();
+    batch["tool_calls"][0] = last_read;
+    batch["tool_calls"][0]["tool_response"] = json!("sk-ant-test-only");
+    assert_eq!(hook(HookPhase::Batch, &batch).unwrap()["decision"], "block");
+    assert_eq!(state().label.conf, Conf::Secret);
+
+    hook(
+        HookPhase::Guard,
+        &json!({
+            "session_id": "fresh", "hook_event_name": "SessionStart", "source": "startup"
+        }),
+    )
+    .unwrap();
+    let reopened_store = SessionStore::new(dir.path()).unwrap();
+    for event in ["UserPromptSubmit", "PreCompact"] {
+        let guard = |session_id| {
+            handle_hook_json(
+                &reopened_store,
+                &policies,
+                HookHarness::Claude,
+                HookPhase::Guard,
+                "/workspace",
+                &json!({"session_id": session_id, "hook_event_name": event}),
+            )
+            .unwrap()
+        };
+        assert_eq!(guard("terminal")["decision"], "block");
+        assert_eq!(guard("fresh"), json!({}));
+    }
+
+    let fork = json!({"session_id": "copy", "hook_event_name": "SessionStart", "source": "fork"});
+    hook(HookPhase::Guard, &fork).unwrap();
+    let fork_prompt = json!({"session_id": "copy", "hook_event_name": "UserPromptSubmit"});
+    assert_eq!(
+        hook(HookPhase::Guard, &fork_prompt).unwrap()["decision"],
+        "block"
+    );
+}
+
+#[test]
+fn claude_checks_final_batch_and_blocks_compaction_after_redaction() {
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::new(dir.path()).unwrap();
+    let policies = parse_policy_dsl(TEST_POLICY).unwrap();
+    let hook = |phase, payload: &Value| {
+        handle_hook_json(
+            &store,
+            &policies,
+            HookHarness::Claude,
+            phase,
+            "/workspace",
+            payload,
+        )
+        .unwrap()
+    };
+    let guard = |event| {
+        hook(
+            HookPhase::Guard,
+            &json!({
+                "session_id": "redacted", "hook_event_name": event, "source": "startup"
+            }),
+        )
+    };
+    guard("SessionStart");
+    let mut call = json!({
+        "session_id": "redacted", "tool_use_id": "read-1", "tool_name": "Read",
+        "tool_input": {"file_path": "/workspace/doc.md"}
+    });
+    assert_eq!(
+        hook(HookPhase::Pre, &call)["hookSpecificOutput"]["permissionDecision"],
+        "allow"
+    );
+    call["tool_response"] = json!({"content":"sk-ant-test-only"});
+    let post = hook(HookPhase::Post, &call);
+    assert!(
+        post["hookSpecificOutput"]["updatedToolOutput"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED")
+    );
+    assert_eq!(guard("UserPromptSubmit")["decision"], "block");
+    assert_eq!(guard("PreCompact")["decision"], "block");
+
+    let mut denied = call.clone();
+    denied["hook_event_name"] = json!("PermissionDenied");
+    hook(HookPhase::Denied, &denied);
+    assert_eq!(guard("UserPromptSubmit")["decision"], "block");
+
+    let mut batch = json!({
+        "session_id": "redacted", "hook_event_name": "PostToolBatch", "tool_calls": [call]
+    });
+    batch["tool_calls"][0]["tool_response"] = json!("[REDACTED]");
+    batch["tool_calls"][0]["tool_use_id"] = json!("another-call");
+    assert_eq!(hook(HookPhase::Batch, &batch), json!({}));
+    assert_eq!(guard("UserPromptSubmit")["decision"], "block");
+    batch["tool_calls"][0]["tool_use_id"] = json!("read-1");
+    assert_eq!(hook(HookPhase::Batch, &batch), json!({}));
+    assert_eq!(guard("UserPromptSubmit"), json!({}));
+    assert_eq!(guard("PreCompact")["decision"], "block");
+
+    batch["tool_calls"][0]["tool_response"] = json!([{"type":"text", "text":"sk-ant-test-only"}]);
+    assert_eq!(hook(HookPhase::Batch, &batch)["decision"], "block");
+    assert_eq!(guard("UserPromptSubmit")["decision"], "block");
+}
+
+#[test]
+fn claude_admits_fresh_and_cleared_history_and_denies_forks() {
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::new(dir.path()).unwrap();
+    let policies = parse_policy_dsl(TEST_POLICY).unwrap();
+    let hook = |phase, payload: &Value| {
+        handle_hook_json(
+            &store,
+            &policies,
+            HookHarness::Claude,
+            phase,
+            "/workspace",
+            payload,
+        )
+        .unwrap()
+    };
+    let start = |session_id, source| {
+        hook(
+            HookPhase::Guard,
+            &json!({
+                "session_id": session_id, "hook_event_name": "SessionStart", "source": source
+            }),
+        )
+    };
+    let prompt = |session_id| {
+        hook(
+            HookPhase::Guard,
+            &json!({
+                "session_id": session_id, "hook_event_name": "UserPromptSubmit"
+            }),
+        )
+    };
+    assert_eq!(prompt("missing-start")["decision"], "block");
+    let legacy_path = dir.path().join("sessions/missing-start.json");
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&legacy_path).unwrap()).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("claude_fresh_history_admitted");
+    legacy["claude_history_admitted"] = json!(true);
+    std::fs::write(legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(prompt("missing-start")["decision"], "block");
+    start("unverified-copy", "fork");
+    assert_eq!(prompt("unverified-copy")["decision"], "block");
+    start("fresh", "startup");
+    assert_eq!(prompt("fresh"), json!({}));
+    start("cleared", "clear");
+    assert_eq!(prompt("cleared"), json!({}));
+    assert_eq!(prompt("unverified-copy")["decision"], "block");
+}
+
 #[test]
 fn cli_status_hook_and_approve_binaries_work_end_to_end() {
     let dir = TempDir::new().expect("tempdir");
@@ -453,13 +813,13 @@ fn cli_audit_exfil_implies_and_disjoint_work() {
 }
 
 #[test]
-fn generated_claude_pre_hook_blocks_when_policy_cannot_load() {
+fn generated_claude_hooks_block_shell_and_fail_closed() {
     let dir = TempDir::new().unwrap();
     let target = dir.path().join("policy path with spaces");
     let initialized = Command::new(env!("CARGO_BIN_EXE_airlock-runtime"))
         .arg("--state-dir")
         .arg(dir.path())
-        .args(["init", "--out"])
+        .args(["init", "--profile", "pr-reviewer-readonly", "--out"])
         .arg(&target)
         .output()
         .unwrap();
@@ -468,9 +828,47 @@ fn generated_claude_pre_hook_blocks_when_policy_cannot_load() {
     let config: Value =
         serde_json::from_slice(&std::fs::read(target.join("airlock-claude-hooks.json")).unwrap())
             .unwrap();
-    let hook = &config["hooks"]["PreToolUse"][0]["hooks"][0];
-    assert_eq!(hook["onFailure"], "block");
+    let hook = |event: &str| &config["hooks"][event][0]["hooks"][0];
+    let run = |event, tool, input| {
+        run_generated_hook(
+            hook(event),
+            &json!({"session_id": "hook-test", "tool_use_id": "hook-1",
+                    "hook_event_name": event, "tool_name": tool, "tool_input": input}),
+        )
+    };
+    assert!(hook("PermissionDenied")["args"].is_array());
+    assert_eq!(hook("PostToolBatch")["onFailure"], "block");
+    assert_eq!(
+        config["hooks"]["SessionStart"][0]["matcher"],
+        "startup|clear|fork"
+    );
+    for event in ["SessionStart", "UserPromptSubmit", "PreCompact"] {
+        let output = run_generated_hook(
+            hook(event),
+            &json!({"session_id": "hook-test", "hook_event_name": event, "source": "clear"}),
+        );
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+
+    for (event, tool) in [("PreToolUse", "Monitor"), ("PreSkillShellCommand", "Bash")] {
+        let output = run(event, tool, json!({"command": "echo test"}));
+        assert!(output.status.success());
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
     std::fs::remove_file(target.join("airlock.policy")).unwrap();
+    for event in ["PreToolUse", "PreSkillShellCommand"] {
+        let output = run(event, "Bash", json!({"command": "echo test"}));
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("failed to read policy"));
+    }
+}
+
+fn run_generated_hook(hook: &Value, input: &Value) -> std::process::Output {
+    assert_eq!(hook["onFailure"], "block");
     let args = hook["args"]
         .as_array()
         .unwrap()
@@ -483,17 +881,8 @@ fn generated_claude_pre_hook_blocks_when_policy_cannot_load() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(
-        child.stdin.take().unwrap(),
-        "{}",
-        json!({"session_id": "hook-test", "tool_use_id": "hook-1",
-            "tool_name": "Read", "tool_input": {"file_path": "doc.md"}})
-    )
-    .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to read policy"));
+    writeln!(child.stdin.take().unwrap(), "{input}").unwrap();
+    child.wait_with_output().unwrap()
 }
 
 #[test]
